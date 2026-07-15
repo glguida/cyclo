@@ -10,7 +10,7 @@ RUN npm ci --force --omit=dev --no-audit --no-fund \
 
 # The pinned Python image is also Debian 13/trixie, so the official Node binary
 # and native npm dependencies built above share the same libc ABI.
-FROM python:3.12-slim@sha256:a39549e211a16149edf74e5fdc9ef03a6767e46cd987c5048b6659b6c9904c94
+FROM python:3.14-slim@sha256:d3400aa122fa42cf0af0dbe8ec3091b047eac5c8f7e3539f7135e86d855dc015
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PIP_NO_CACHE_DIR=1
