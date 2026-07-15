@@ -1,4 +1,4 @@
-FROM node:22-trixie-slim@sha256:e6d9a389d34ff9678438af985c9913fbd1eb6ed36e80fea56644f4b4f6dd70ba AS agent-tools
+FROM node:26-trixie-slim@sha256:715e55e4b84e4bb0ff48e49b398a848f08e55daed8eb6a0ea1839ae53bc57583 AS agent-tools
 
 WORKDIR /opt/cyclo-agent-tools/lib
 COPY package.json package-lock.json ./
