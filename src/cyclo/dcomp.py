@@ -86,7 +86,7 @@ class DCompClient:
         bound_endpoint = store.bound_docker_endpoint
         if bound_endpoint is not None:
             self._environment["DOCKER_HOST"] = bound_endpoint
-            # A selected Docker context must not override the installation's
+            # A selected Docker context must not override the realm's
             # durable daemon binding.
             self._environment.pop("DOCKER_CONTEXT", None)
         self._compatible = False
