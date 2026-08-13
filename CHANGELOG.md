@@ -2,23 +2,37 @@
 
 All notable changes to Cyclo are documented in this file.
 
+## [0.2.6] - 2026-08-12
+
+Cyclo 0.2.6 moves gateway discovery and credential administration onto
+versioned component interfaces. Provider discovery and usage are read-only
+RPCs; login, logout, and rename are serialized with each other in the gateway
+component while read-only calls and inference continue against an immutable
+catalogue snapshot. Login uses a scoped DComp standard-I/O attachment while the
+typed admin RPC defines the operation lifetime. Temporary gateway
+administration containers and post-mutation gateway restarts are no longer
+used. This release requires DComp 0.1.2. The first repair after upgrading DComp
+replaces older component containers once so their global standard input remains
+attachable; declared persistent volumes survive that replacement.
+
 ## [0.2.5] - 2026-08-11
 
 Cyclo 0.2.5 makes the system host configuration and shared runtime state one
-coherent realm, and adds explicit gateway account administration.
+coherent Cyclo runtime, and adds explicit gateway account administration.
 
-### Shared host realms
+### Shared host runtimes
 
 - Make `/etc/cyclo/host.conf` and `/var/lib/cyclo` the coherent
-  default realm, containing one gateway/login store, Provider graph, team
+  default runtime, containing one gateway/login store, Provider graph, team
   inventory, AgentWS/Pi state, and DComp system.
-- Document `/etc/cyclo/host.conf` and `/var/lib/cyclo` as the default realm
+- Document `/etc/cyclo/host.conf` and `/var/lib/cyclo` as the default runtime
   paths while leaving ownership, groups, modes, ACLs, and write authority to the
   host filesystem.
-- Add `--local` as shorthand for a self-contained per-user XDG realm;
+- Add `--local` as shorthand for a self-contained per-user XDG runtime;
   both it and explicit state roots use their own `STATE_ROOT/host.conf`.
-- Rebind the legacy XDG realm's recorded system-configuration scope to its
-  local `host.conf` under the realm lock without copying configuration content.
+- Rebind the legacy XDG runtime's recorded system-configuration scope to its
+  local `host.conf` under the runtime lock without copying configuration
+  content.
 
 ### Gateway account administration
 

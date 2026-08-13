@@ -3,28 +3,35 @@
 The gateway is Cyclo's fixed root Provider and credential boundary. It owns
 accounts, API keys, OAuth refresh state, the concrete Pi model catalogue,
 native provider calls, and usage accounting. It does not parse `host.conf` or
-manage intermediate components.
+manage intermediate components. Each account is backed by an account-scoped
+native Pi `Models` runtime, `CredentialStore`, and `ModelsStore` projection.
 
 ```text
 component gateway
 provide cyclo.component.v1.Component
+provide cyclo.gateway.v1.Discovery
+provide cyclo.gateway.v1.Usage
+provide cyclo.gateway.v1.Admin
 provide cyclo.provider.v1.Provider
 ```
 
-Both services use ConnectRPC over HTTP/1.1 on `0.0.0.0:50051`. DComp exposes
-that port only to explicitly linked consumers on private Docker networks. Only
-the gateway container mounts `/var/lib/cyclo-gateway`, containing `auth.json`
-and `usage.jsonl`.
+All services use ConnectRPC over HTTP/1.1 on `0.0.0.0:50051`. DComp exposes the
+Provider interface to linked consumers on private Docker networks and publishes
+the same component port on a dynamic host-loopback port for Cyclo's Discovery,
+Usage, and Admin calls. Only the gateway container mounts
+`/var/lib/cyclo-gateway`, containing `auth.json`, `models-cache.json`, and
+`usage.jsonl`.
 
 ## Inference boundary
 
-Cyclo routes an `Infer` request using only its outer `model` field. The gateway
-then resolves the corresponding account credential and passes the opaque
-payload to its Pi endpoint adapter.
+Cyclo routes an `Infer` request using only its outer `model` field and passes
+the opaque payload to that account's Pi runtime.
 
 That adapter parses only the Pi call frame (`context` plus `options`) and calls
-the pinned `pi-ai` `streamSimple` implementation with the gateway-owned native
-model and credential. It does not interpret or validate prompt content,
+the pinned `pi-ai` `Models.streamSimple` with the gateway-owned native model.
+Pi owns provider dispatch, API-key and OAuth resolution, locked OAuth refresh,
+credential-specific model filtering, provider environment, headers, and base
+URL preparation. The gateway does not interpret or validate prompt content,
 history, tools, JSON Schema, reasoning, tool arguments, or returned Pi events.
 Every native Pi event is serialized immediately into one response payload.
 The one gateway-specific egress check is schema-independent: if a serialized
@@ -40,18 +47,42 @@ allowlist. ConnectRPC carries cancellation out of band.
 
 Incoming RPC headers are never forwarded. Provider credentials never appear in
 the model catalogue, request payload, Docker arguments, logs, or downstream
-containers. The public catalogue is a startup snapshot; credential or model
-changes therefore require a gateway restart, which the host-side gateway
-credential commands perform automatically. Health detects when the committed
-non-secret catalogue differs from that snapshot, so an interrupted
-post-mutation restart is repaired by the next ordinary start or model
-operation. Login builds the candidate catalogue in memory before atomically
-replacing `auth.json`; an unknown provider or unusable custom catalogue leaves
-the previous credential store and running gateway untouched. Per-account
-logout and rename use the same kernel lock and atomic replacement as login and
-OAuth refresh, and never rewrite `usage.jsonl`. Rename preserves the concrete
-provider when upgrading a legacy credential that inferred it from its old
-account name.
+containers. Login runs the provider's native Pi login flow against a staged
+credential store, verifies Pi's available models, and atomically replaces only
+that account in `auth.json`; an unknown provider or unusable catalogue leaves
+the previous credential store and running gateway untouched. Successful
+Login, Logout, and Rename calls reload the in-process catalogue before their
+Admin response, so the updated models become visible without a service restart.
+Credential mutations use the same kernel lock and atomic replacement as OAuth
+refresh, and never rewrite `usage.jsonl`. Rename preserves the concrete provider
+when upgrading a legacy credential that inferred it from its old account name.
+Pi's dynamic per-account model catalogue is persisted separately in
+`models-cache.json` and follows account rename/logout.
+
+All built-in Pi text providers and all text APIs in the pinned Pi release are
+eligible for publication; there is no Cyclo API allowlist. Pi image generation
+uses a different request/result contract and is not part of Cyclo's streaming
+Provider ABI.
+
+Login selects OAuth when the Pi provider offers it and otherwise enters the
+provider's native API-key or ambient-credential flow. `--api-key-stdin` and
+`--api-key-env` explicitly select API-key login for a provider that also offers
+OAuth. In a terminal, the native flow can ask for structured fields such as a
+Cloudflare account/gateway, an AWS profile, or Google Cloud project and
+credential path. Piped stdin and `--api-key-env` provide one secret value and
+are suitable for ordinary single-key providers. Ambient credential files and
+environment variables must be visible inside the gateway container.
+OAuth URLs and device codes are printed through the attached terminal. A
+provider flow whose only completion path is a loopback browser callback inside
+the container is not supported; choose its manual-code or device-code option
+when available.
+
+Admin Login, Logout, and Rename are serialized with each other. They do not
+block Provider inference, model listing, Discovery, or Usage while a user is
+answering login prompts. Read paths use the current immutable catalogue
+snapshot; a successful Admin operation builds and swaps in its replacement
+before replying. Login uses the component's standard input and output through
+a temporary DComp attachment.
 
 Models using the Pi inference format must publish positive context-window and
 output-token limits. The gateway excludes an unusable model without hiding
@@ -80,9 +111,9 @@ restart repair has run.
 | Path | Purpose | Access |
 | --- | --- | --- |
 | `/var/lib/cyclo-gateway/auth.json` | API keys and OAuth credentials | private, writable |
+| `/var/lib/cyclo-gateway/models-cache.json` | Pi dynamic model catalogues, scoped by account | private, writable |
 | `/var/lib/cyclo-gateway/usage.jsonl` | request/token audit | private, writable |
-| `/etc/cyclo-gateway/models.json` | optional custom Pi catalogue | read-only |
-| TCP port `50051` | Component and Provider ConnectRPC | DComp private links only |
+| TCP port `50051` | Component, Provider, Discovery, Usage, and Admin ConnectRPC | DComp links and a dynamic host-loopback publication |
 
 ## Build and test
 
@@ -90,19 +121,24 @@ From `src/cyclo/components`:
 
 ```sh
 npm --prefix protocol/component ci
+npm --prefix protocol/gateway ci
 npm --prefix protocol/provider ci
 npm --prefix gateway ci
 npm --prefix protocol/component test
+npm --prefix protocol/gateway test
 npm --prefix protocol/provider test
 npm --prefix gateway test
 docker build -f gateway/Dockerfile -t cyclo-gateway-component .
 ```
 
-The image also performs one-shot login, logout, rename, and usage commands
-against its private state volume. `providers` needs no credential store;
-`login`, `logout`, and `rename` write only `auth.json`; `usage` requires the
-existing store and reads the audit without exposing credentials. Logout is
-local removal and does not attempt provider-side token revocation. The host
-labels these command containers and removes a verified abandoned command after
-controller or host failure; the named credential volume is never created or
-removed by usage cleanup.
+Cyclo does not launch a second copy of this image for administration. It calls
+Discovery and Usage on the running component, calls Logout and Rename as unary
+Admin RPCs, and combines Admin.Login with `dcomp attach` so the login code uses
+the running component's fd 0/1/2. The attachment exists only for the RPC
+lifetime. Logout is local removal and does not attempt provider-side token
+revocation.
+
+The dynamic gateway publication is loopback-only, but the gateway protocol has
+no per-request authentication. Host processes able to reach that port are
+inside the gateway administration boundary; it must not be published on an
+untrusted interface.

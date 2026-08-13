@@ -426,7 +426,7 @@ def test_state_creation_respects_the_process_umask(
     assert stat.S_IMODE(store.docker_endpoint_path.stat().st_mode) == 0o640
 
 
-def test_host_realm_uses_a_writable_root_without_changing_its_mode(
+def test_shared_runtime_uses_a_writable_root_without_changing_its_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -458,7 +458,7 @@ def test_host_realm_uses_a_writable_root_without_changing_its_mode(
     assert [item.id for item in reopened.list()] == ["alpha"]
 
 
-def test_host_realm_attempts_to_create_a_missing_root(
+def test_shared_runtime_attempts_to_create_a_missing_root(
     tmp_path: Path,
 ) -> None:
     store = StateStore(
@@ -475,7 +475,7 @@ def test_host_realm_attempts_to_create_a_missing_root(
 
 
 def test_system_state_root_cannot_be_reinterpreted_as_private() -> None:
-    with pytest.raises(CycloError, match="shared host realm"):
+    with pytest.raises(CycloError, match="default shared runtime"):
         StateStore(Path("/var/lib/cyclo"), shared=False)
 
 

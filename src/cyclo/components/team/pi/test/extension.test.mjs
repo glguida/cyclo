@@ -124,26 +124,17 @@ test("turns a gateway audit failure into a Pi error before done", async () => {
   const model = portableModel("work/model-a");
   const nativeEvents = successfulEvents({ provider: "work", id: "model-a" });
   let auditAttempts = 0;
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     catalogue: {
       models: [model],
       routes: Object.assign(Object.create(null), {
-        [model.id]: {
-          publicModel: model,
-          rawModel: {
-            id: "model-a",
-            provider: "openai",
-            api: "openai-responses",
-          },
-        },
+        [model.id]: nativeGatewayRoute(
+          model,
+          () => nativeStream(nativeEvents),
+        ),
       }),
     },
-    credentials: { async resolve() { return { apiKey: "gateway-key" }; } },
-    backend: createPiAdapter({
-      streamers: {
-        "openai-responses": () => nativeStream(nativeEvents),
-      },
-    }),
+    backend: createPiAdapter(),
     audit: {
       async record() {
         auditAttempts += 1;
@@ -195,31 +186,23 @@ test("waits and replays after gateway 429 exhaustion crosses real ConnectRPC", a
   const waits = [];
   const audit = [];
   let nativeCalls = 0;
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     catalogue: {
       models: [model],
       routes: Object.assign(Object.create(null), {
-        [model.id]: {
-          publicModel: model,
-          rawModel: {
-            id: "model-a",
-            provider: "openai",
-            api: "openai-responses",
+        [model.id]: nativeGatewayRoute(
+          model,
+          (_model, _context, options) => {
+            nativeCalls += 1;
+            return nativeCalls === 1
+              ? nativeUsageLimit(options, { "retry-after-ms": "1500" })
+              : nativeStream(successfulEvents(selected));
           },
-        },
+        ),
       }),
     },
-    credentials: { async resolve() { return { apiKey: "gateway-key" }; } },
     backend: createPiAdapter({
       now: () => now,
-      streamers: {
-        "openai-responses": (_model, _context, options) => {
-          nativeCalls += 1;
-          return nativeCalls === 1
-            ? nativeUsageLimit(options, { "retry-after-ms": "1500" })
-            : nativeStream(successfulEvents(selected));
-        },
-      },
     }),
     audit: { async record(entry) { audit.push(entry); } },
   });
@@ -610,6 +593,27 @@ async function* nativeUsageLimit(options, headers) {
     error: {
       errorMessage: "provider account exhausted",
       usage: zeroUsage(),
+    },
+  };
+}
+
+function nativeGatewayRoute(publicModel, streamer) {
+  const provider = "openai";
+  const secret = "gateway-key";
+  const rawModel = {
+    id: "model-a",
+    provider,
+    api: "openai-responses",
+  };
+  return {
+    publicModel,
+    provider,
+    rawModel,
+    credentialStore: {
+      async read() { return { type: "api_key", key: secret }; },
+    },
+    models: {
+      streamSimple: streamer,
     },
   };
 }

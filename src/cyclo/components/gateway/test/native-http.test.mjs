@@ -4,6 +4,10 @@ import { createServer } from "node:http";
 import test from "node:test";
 
 import { Code, ConnectError } from "@connectrpc/connect";
+import { createModels, createProvider, envApiKeyAuth } from "@earendil-works/pi-ai";
+import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+import { openAICodexResponsesApi } from "@earendil-works/pi-ai/api/openai-codex-responses.lazy";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { resourceExhaustedRetryAt } from "@cyclo/provider/errors";
 
 import { createPiAdapter } from "../src/pi-adapter.mjs";
@@ -40,9 +44,8 @@ test("the real Pi adapter sends an arbitrary tool schema unchanged", async (t) =
   };
   const output = [];
   for await (const response of createPiAdapter().infer(
-    route(`http://127.0.0.1:${port}/v1`),
+    route(`http://127.0.0.1:${port}/v1`, "openai-responses", "test-only-key"),
     JSON.stringify({ context, options: { maxTokens: 32 } }),
-    { apiKey: "test-only-key" },
     new AbortController().signal,
   )) output.push(JSON.parse(response.payload));
 
@@ -92,12 +95,11 @@ test("the real Codex adapter returns body-only exhaustion without sleeping", asy
 
   await assert.rejects(
     collect(adapter.infer(
-      route(`http://127.0.0.1:${port}`, "openai-codex-responses"),
+      route(`http://127.0.0.1:${port}`, "openai-codex-responses", codexToken()),
       JSON.stringify({
         context: { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
         options: { maxTokens: 32 },
       }),
-      { apiKey: codexToken() },
       new AbortController().signal,
     )),
     (error) => error instanceof ConnectError
@@ -145,12 +147,15 @@ test("the real Anthropic and OpenAI adapters expose SDK 429s as exhaustion", asy
 
       await assert.rejects(
         collect(createPiAdapter({ now: () => now }).infer(
-          route(`http://127.0.0.1:${port}${api === "openai-responses" ? "/v1" : ""}`, api),
+          route(
+            `http://127.0.0.1:${port}${api === "openai-responses" ? "/v1" : ""}`,
+            api,
+            "test-only-key",
+          ),
           JSON.stringify({
             context: { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
             options: { maxTokens: 32 },
           }),
-          { apiKey: "test-only-key" },
           new AbortController().signal,
         )),
         (error) => error instanceof ConnectError
@@ -163,27 +168,56 @@ test("the real Anthropic and OpenAI adapters expose SDK 429s as exhaustion", asy
   }
 });
 
-function route(baseUrl, api = "openai-responses") {
+function route(baseUrl, api = "openai-responses", apiKey = "test-only-key") {
   const provider = api === "anthropic-messages"
     ? "anthropic"
     : api === "openai-codex-responses"
       ? "openai-codex"
       : "openai";
+  const rawModel = {
+    id: "gpt-test",
+    name: "GPT test",
+    provider,
+    api,
+    baseUrl,
+    reasoning: false,
+    input: ["text"],
+    contextWindow: 4096,
+    maxTokens: 1024,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  const credential = { type: "api_key", key: apiKey };
+  const credentialStore = {
+    async read() { return structuredClone(credential); },
+    async list() { return [{ providerId: provider, type: credential.type }]; },
+    async modify(_providerId, fn) {
+      return await fn(structuredClone(credential)) ?? structuredClone(credential);
+    },
+    async delete() {},
+  };
+  const nativeProvider = createProvider({
+    id: provider,
+    baseUrl,
+    auth: { apiKey: envApiKeyAuth("test key", []) },
+    models: [rawModel],
+    api: apiStreams(api),
+  });
+  const models = createModels({ credentials: credentialStore });
+  models.setProvider(nativeProvider);
   return {
     publicModel: { id: "work/gpt-test" },
-    rawModel: {
-      id: "gpt-test",
-      name: "GPT test",
-      provider,
-      api,
-      baseUrl,
-      reasoning: false,
-      input: ["text"],
-      contextWindow: 4096,
-      maxTokens: 1024,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    },
+    provider,
+    rawModel,
+    models,
+    credentialStore,
   };
+}
+
+function apiStreams(api) {
+  if (api === "anthropic-messages") return anthropicMessagesApi();
+  if (api === "openai-codex-responses") return openAICodexResponsesApi();
+  if (api === "openai-responses") return openAIResponsesApi();
+  throw new Error(`unsupported test API ${api}`);
 }
 
 function codexToken() {

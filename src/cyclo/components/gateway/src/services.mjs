@@ -1,179 +1,275 @@
-import { Code, ConnectError } from "@connectrpc/connect";
-import { getApiProvider } from "@earendil-works/pi-ai/compat";
-import { HealthStatus } from "@cyclo/component/contract";
+import { dirname, join } from "node:path";
 
-import { createUsageAudit, usageRecord } from "./audit.mjs";
+import { Code, ConnectError } from "@connectrpc/connect";
+import { HealthStatus } from "@cyclo/component/contract";
+import { AuthenticationMethod } from "@cyclo/gateway-protocol/contract";
+
+import { logout, rename } from "./accounts.mjs";
+import {
+  aggregateUsageFile,
+  createUsageAudit,
+  usageRecord,
+} from "./audit.mjs";
 import { buildCatalogue } from "./catalogue.mjs";
-import { createCredentialResolver } from "./credentials.mjs";
-import { createPiAdapter } from "./pi-adapter.mjs";
+import { login } from "./login.mjs";
+import { createPiAdapter, GatewayCredentialError } from "./pi-adapter.mjs";
+import { getPiProvider, getPiProviders } from "./pi-registry.mjs";
+import { discoverSupportedProviders } from "./providers.mjs";
 
 const DEFAULTS = Object.freeze({
   authPath: "/var/lib/cyclo-gateway/auth.json",
-  modelsPath: "/var/lib/cyclo-gateway/models.json",
   usagePath: "/var/lib/cyclo-gateway/usage.jsonl",
 });
 
-export function createGatewayServices(options = {}) {
+export async function createGatewayServices(options = {}) {
   const env = options.env ?? process.env;
+  const providers = options.providers ?? getPiProviders();
+  const getProvider = options.getProvider
+    ?? (options.providers === undefined
+      ? getPiProvider
+      : (id) => providers.find((provider) => provider.id === id));
+  const authPath = env.CYCLO_GATEWAY_AUTH_JSON ?? DEFAULTS.authPath;
   const paths = {
-    authPath: env.CYCLO_GATEWAY_AUTH_JSON ?? DEFAULTS.authPath,
-    modelsPath: env.CYCLO_GATEWAY_MODELS_JSON ?? DEFAULTS.modelsPath,
+    authPath,
+    modelsCachePath: env.CYCLO_GATEWAY_MODELS_CACHE_JSON
+      ?? join(dirname(authPath), "models-cache.json"),
     usagePath: env.CYCLO_GATEWAY_USAGE_JSONL ?? DEFAULTS.usagePath,
   };
   const loadCatalogue = options.loadCatalogue ?? (() => buildCatalogue({
     authPath: paths.authPath,
-    modelsPath: paths.modelsPath,
-    getApiProvider,
+    modelsCachePath: paths.modelsCachePath,
+    getProvider,
+    signal: options.signal,
   }));
   if (typeof loadCatalogue !== "function") {
     throw new TypeError("loadCatalogue must be a function");
   }
-  const catalogue = options.catalogue ?? loadCatalogue();
-  const loadedCatalogueSignature = catalogueSignature(catalogue);
+
   const warn = options.warn ?? console.warn;
   if (typeof warn !== "function") throw new TypeError("warn must be a function");
-  for (const diagnostic of catalogue.diagnostics ?? []) {
-    const route = safeDiagnostic(
-      diagnostic.model
-        ? `${diagnostic.account}/${diagnostic.model}`
-        : diagnostic.account,
-      1_024,
-      "unknown",
-    );
-    warn(
-      `Cyclo gateway excluded unusable catalogue entry ${route}: `
-      + safeDiagnostic(
-        diagnostic.message,
-        512,
-        "invalid catalogue entry",
-      ),
-    );
-  }
-  const credentials = options.credentials ?? createCredentialResolver({
-    authPath: paths.authPath,
-  });
+
+  let catalogue = options.catalogue ?? await loadCatalogue();
+  reportDiagnostics(catalogue, warn);
+
   const backend = options.backend ?? createPiAdapter();
   const audit = options.audit ?? createUsageAudit(paths.usagePath);
+  const aggregateUsage = options.aggregateUsage ?? aggregateUsageFile;
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  const loginOperation = options.login ?? login;
+  const logoutOperation = options.logout ?? logout;
+  const renameOperation = options.rename ?? rename;
+  const mutate = serialExecutor();
+
+  const reloadCatalogue = async () => {
+    const replacement = await loadCatalogue();
+    reportDiagnostics(replacement, warn);
+    catalogue = replacement;
+  };
+
+  async function* infer(request, context = {}) {
+    const started = Date.now();
+    const route = catalogue.routes[request.model];
+    if (!route) throw new ConnectError("unknown model", Code.NotFound);
+
+    let usage;
+    let failure;
+    let pendingResponse;
+    let auditAttempted = false;
+    const writeOutcome = async (outcome) => {
+      auditAttempted = true;
+      await record(audit, usageRecord({
+        model: request.model,
+        started,
+        outcome,
+        usage,
+      }));
+    };
+
+    try {
+      try {
+        for await (const response of backend.infer(
+          route,
+          request.payload,
+          context.signal,
+        )) {
+          if (response.usage !== undefined) usage = response.usage;
+          if (pendingResponse !== undefined) {
+            yield { payload: pendingResponse.payload };
+          }
+          pendingResponse = response;
+        }
+      } catch (error) {
+        failure = error;
+      }
+
+      await writeOutcome(
+        failure instanceof GatewayCredentialError
+          ? "credential_unavailable"
+          : failure instanceof ConnectError
+            ? `rpc_${failure.code}`
+            : failure
+              ? "internal"
+              : "ok",
+      );
+      if (failure instanceof GatewayCredentialError) {
+        throw new ConnectError("gateway credential unavailable", Code.Unavailable);
+      }
+      if (failure instanceof ConnectError) throw failure;
+      if (failure) throw new ConnectError("gateway inference failed", Code.Internal);
+      if (pendingResponse !== undefined) yield { payload: pendingResponse.payload };
+    } finally {
+      if (!auditAttempted) {
+        await writeOutcome(
+          context.signal?.aborted ? `rpc_${Code.Canceled}` : "client_abandoned",
+        );
+      }
+    }
+  }
 
   return Object.freeze({
     component: Object.freeze({
       health() {
         try {
-          if (
-            options.catalogue === undefined
-            && catalogueSignature(loadCatalogue()) !== loadedCatalogueSignature
-          ) {
-            throw new Error("gateway catalogue changed");
-          }
-          credentials.check?.(Object.values(catalogue.routes));
           audit.check?.();
-          return {
-            status: HealthStatus.READY,
-            message: "ready",
-          };
+          return { status: HealthStatus.READY, message: "ready" };
         } catch {
           return {
             status: HealthStatus.NOT_READY,
-            message: "gateway configuration unavailable",
+            message: "gateway storage unavailable",
           };
         }
       },
     }),
+
+    discovery: Object.freeze({
+      listProviders() {
+        return { providers: discoverSupportedProviders({ providers }) };
+      },
+    }),
+
+    usage: Object.freeze({
+      async getUsage() {
+        return usageResponse(await aggregateUsage(paths.usagePath));
+      },
+    }),
+
+    admin: Object.freeze({
+      login(request, context = {}) {
+        return mutate(async () => {
+          const authentication = loginAuthentication(request.authentication);
+          const arguments_ = [request.provider];
+          if (request.account) arguments_.push("--as", request.account);
+          if (authentication === "api_key") arguments_.push("--api-key-stdin");
+          const result = await loginOperation(arguments_, {
+            env,
+            input,
+            output,
+            interactive: request.interactive,
+            authentication,
+            announce: false,
+            signal: context.signal,
+            getProvider,
+          });
+          await reloadCatalogue();
+          return {
+            account: result.account,
+            authentication: authenticationMethod(result.credentialType),
+          };
+        }, context.signal);
+      },
+
+      logout(request, context = {}) {
+        return mutate(async () => {
+          const result = await logoutOperation([request.account], { env, output: null });
+          await reloadCatalogue();
+          return { account: result.account };
+        }, context.signal);
+      },
+
+      rename(request, context = {}) {
+        return mutate(async () => {
+          const result = await renameOperation(
+            [request.account, request.newAccount],
+            { env, output: null },
+          );
+          await reloadCatalogue();
+          return { account: result.account, newAccount: result.newAccount };
+        }, context.signal);
+      },
+    }),
+
     provider: Object.freeze({
       listModels() {
         return { models: catalogue.models };
       },
-
-      async *infer(request, context) {
-        const started = Date.now();
-        const route = catalogue.routes[request.model];
-        if (!route) throw new ConnectError("unknown model", Code.NotFound);
-        let credential;
-        try {
-          credential = await credentials.resolve(route);
-        } catch {
-          await record(audit, usageRecord({
-            model: request.model,
-            started,
-            outcome: "credential_unavailable",
-          }));
-          throw new ConnectError("gateway credential unavailable", Code.Unavailable);
-        }
-
-        let usage;
-        let failure;
-        let pendingResponse;
-        let auditAttempted = false;
-        const writeOutcome = async (outcome) => {
-          auditAttempted = true;
-          await record(audit, usageRecord({
-            model: request.model,
-            started,
-            outcome,
-            usage,
-          }));
-        };
-        try {
-          try {
-            const dispatchRoute = credential.effectiveModel
-              ? { ...route, rawModel: credential.effectiveModel }
-              : route;
-            const responses = backend.infer(
-              dispatchRoute,
-              request.payload,
-              credential,
-              context.signal,
-            );
-            for await (const response of responses) {
-              if (response.usage !== undefined) usage = response.usage;
-              if (pendingResponse !== undefined) {
-                yield { payload: pendingResponse.payload };
-              }
-              pendingResponse = response;
-            }
-          } catch (error) {
-            failure = error;
-          }
-
-          await writeOutcome(failure instanceof ConnectError
-            ? `rpc_${failure.code}`
-            : failure
-              ? "internal"
-              : "ok");
-          if (failure instanceof ConnectError) throw failure;
-          if (failure) throw new ConnectError("gateway inference failed", Code.Internal);
-          if (pendingResponse !== undefined) {
-            yield { payload: pendingResponse.payload };
-          }
-        } finally {
-          if (!auditAttempted) {
-            await writeOutcome(context.signal?.aborted ? `rpc_${Code.Canceled}` : "client_abandoned");
-          }
-        }
-      },
+      infer,
     }),
   });
 }
 
-function catalogueSignature(catalogue) {
-  const routes = Object.keys(catalogue.routes ?? {})
-    .sort()
-    .map((id) => {
-      const {
-        apiProvider: _apiProvider,
-        publicModel: _publicModel,
-        ...route
-      } = catalogue.routes[id];
-      return [id, route];
+function serialExecutor() {
+  let tail = Promise.resolve();
+  return (operation, signal) => {
+    const result = tail.then(async () => {
+      signal?.throwIfAborted();
+      return operation();
     });
-  return JSON.stringify(
-    {
-      models: catalogue.models,
-      routes,
-      diagnostics: catalogue.diagnostics ?? [],
-    },
-    (_key, value) => typeof value === "bigint" ? value.toString() : value,
-  );
+    tail = result.catch(() => {});
+    return result;
+  };
+}
+
+function loginAuthentication(value) {
+  if (value === undefined || value === AuthenticationMethod.UNSPECIFIED) return undefined;
+  if (value === AuthenticationMethod.OAUTH) return "oauth";
+  if (value === AuthenticationMethod.API_KEY) return "api_key";
+  throw new ConnectError("invalid login authentication method", Code.InvalidArgument);
+}
+
+function authenticationMethod(value) {
+  if (value === "oauth") return AuthenticationMethod.OAUTH;
+  if (value === "api_key") return AuthenticationMethod.API_KEY;
+  throw new ConnectError("login authentication method is required", Code.InvalidArgument);
+}
+
+function usageResponse(report) {
+  const counters = (value) => ({
+    requests: BigInt(value.requests),
+    latencyMs: BigInt(value.latency_ms),
+    inputTokens: BigInt(value.input_tokens),
+    outputTokens: BigInt(value.output_tokens),
+    totalTokens: BigInt(value.total_tokens),
+    cachedInputTokens: BigInt(value.cached_input_tokens),
+    reasoningTokens: BigInt(value.reasoning_tokens),
+    outcomes: Object.fromEntries(
+      Object.entries(value.outcomes).map(([name, count]) => [name, BigInt(count)]),
+    ),
+  });
+  return {
+    version: report.version,
+    totals: counters(report.totals),
+    byProvider: Object.fromEntries(
+      Object.entries(report.by_provider).map(([name, value]) => [name, counters(value)]),
+    ),
+    byModel: Object.fromEntries(
+      Object.entries(report.by_model).map(([name, value]) => [name, counters(value)]),
+    ),
+  };
+}
+
+function reportDiagnostics(catalogue, warn) {
+  for (const entry of catalogue.diagnostics ?? []) {
+    const route = safeDiagnostic(
+      entry.model ? `${entry.account}/${entry.model}` : entry.account,
+      1_024,
+      "unknown",
+    );
+    warn(
+      `Cyclo gateway excluded unusable catalogue entry ${route}: `
+      + safeDiagnostic(entry.message, 512, "invalid catalogue entry"),
+    );
+  }
 }
 
 async function record(audit, value) {

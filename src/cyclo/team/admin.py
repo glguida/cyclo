@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 from ..errors import CycloError
-from ..images import Images
+from ..runtime_tools import RuntimeTools
 from ..state import Instance, StateStore
 
 
@@ -33,10 +33,16 @@ _TOOL_AUTHORITY = {
 class TaskAdmin:
     """Run AgentWS administration inside a container with queue-only authority."""
 
-    def __init__(self, store: StateStore, instance: Instance) -> None:
+    def __init__(
+        self,
+        store: StateStore,
+        instance: Instance,
+        *,
+        tools: RuntimeTools | None = None,
+    ) -> None:
         self.store = store
         self.instance = instance
-        self.images = Images(endpoint=store.docker_endpoint)
+        self.tools = tools or RuntimeTools(endpoint=store.docker_endpoint)
 
     def run(
         self,
@@ -55,13 +61,15 @@ class TaskAdmin:
             )
         self._ensure_queue()
         with self._staged_specification(specification) as staged:
-            self._remove_abandoned()
+            self.tools.remove_abandoned_containers(
+                _TOOL_LABEL,
+                self.store.system,
+            )
             name = (
                 f"cyclo-{self.store.system}-task-tool-"
                 f"{uuid.uuid4().hex}"
             )
             command = [
-                "run",
                 "--rm",
                 "--init",
                 "--read-only",
@@ -104,7 +112,7 @@ class TaskAdmin:
                     *selected_arguments,
                 )
             )
-            result = self.images.command(command, check=False, capture=False)
+            result = self.tools.run_container(command, capture=False)
             return result.returncode
 
     def _ensure_queue(self) -> None:
@@ -150,33 +158,6 @@ class TaskAdmin:
             if descriptor >= 0:
                 os.close(descriptor)
             path.unlink(missing_ok=True)
-
-    def _remove_abandoned(self) -> None:
-        result = self.images.command(
-            [
-                "container",
-                "ls",
-                "--all",
-                "--quiet",
-                "--no-trunc",
-                "--filter",
-                f"label={_TOOL_LABEL}={self.store.system}",
-            ],
-            check=False,
-        )
-        if result.returncode != 0:
-            raise CycloError("cannot enumerate abandoned task tools")
-        for identifier in sorted(set((result.stdout or "").splitlines())):
-            if not identifier:
-                continue
-            removed = self.images.command(
-                ["container", "rm", "--force", "--", identifier],
-                check=False,
-            )
-            if removed.returncode != 0:
-                raise CycloError(
-                    f"cannot remove abandoned task tool {identifier}"
-                )
 
 
 def _bind(source: Path, target: str, *, read_only: bool = False) -> str:

@@ -40,12 +40,13 @@ elif [ "$require_dcomp" -eq 1 ] && command -v dcomp >/dev/null 2>&1; then
     dcomp=$(command -v dcomp)
 fi
 if [ "$require_dcomp" -eq 1 ] && [ -z "$dcomp" ]; then
-    fail "DComp is required; install machine API 1 or set CYCLO_DCOMP"
+    fail "DComp >= 0.1.2 with machine API 1 is required; install it or set CYCLO_DCOMP"
 fi
 if [ -n "$dcomp" ]; then
     dcomp=$(CDPATH= cd -- "$(dirname -- "$dcomp")" && pwd)/$(basename -- "$dcomp")
     "$python" - "$dcomp" <<'PY'
 import json
+import re
 import subprocess
 import sys
 
@@ -72,7 +73,20 @@ if (
     or not isinstance(document.get("version"), str)
     or not document["version"]
 ):
-    raise SystemExit(f"DComp machine API 1 is required, found: {document!r}")
+    raise SystemExit(f"DComp >= 0.1.2 with machine API 1 is required, found: {document!r}")
+match = re.fullmatch(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
+    document["version"],
+)
+if match is None:
+    raise SystemExit(f"DComp returned a non-semantic version: {document['version']!r}")
+core = tuple(int(match.group(index)) for index in range(1, 4))
+if core < (0, 1, 2) or (core == (0, 1, 2) and match.group(4) is not None):
+    raise SystemExit(
+        f"DComp >= 0.1.2 with machine API 1 is required, found: {document!r}"
+    )
 PY
     export CYCLO_DCOMP=$dcomp
 else
@@ -299,20 +313,20 @@ case $installed_root in
 esac
 
 printf '%s\n' '==> checking wheel-only commands and package resources'
-[ "$("$cyclo" --version)" = "cyclo 0.2.5" ] \
+[ "$("$cyclo" --version)" = "cyclo 0.2.6" ] \
     || fail "installed command reports an unexpected release version"
 "$venv/bin/python" -c '
 from importlib.metadata import distribution
 dist = distribution("cyclo-agent")
 assert dist.metadata["Name"] == "cyclo-agent"
-assert dist.version == "0.2.5"
+assert dist.version == "0.2.6"
 import cyclo
 assert cyclo.__version__ == dist.version
 '
 
 root_help=$("$cyclo" --help)
 printf '%s\n' "$root_help" | grep -F -- '--local' >/dev/null \
-    || fail "installed command help omits private local-realm selection"
+    || fail "installed command help omits private local-runtime selection"
 
 gateway_help=$("$cyclo" gateway --help)
 printf '%s\n' "$gateway_help" | grep -F 'providers' >/dev/null \
@@ -434,6 +448,27 @@ PY
         || fail "doctor did not report DComp"
     grep -F 'ok  component gateway' "$doctor_log" >/dev/null \
         || fail "doctor did not report a healthy gateway"
+
+    gateway_providers=$("$cyclo" --state-root "$state_root" gateway providers)
+    printf '%s\n' "$gateway_providers"
+    printf '%s\n' "$gateway_providers" | grep -F 'openai' >/dev/null \
+        || fail "gateway discovery omitted the OpenAI API-key provider"
+    CYCLO_RELEASE_GATEWAY_KEY=release-acceptance-dummy-key \
+        "$cyclo" --state-root "$state_root" gateway login openai \
+        --as release-smoke --api-key-env CYCLO_RELEASE_GATEWAY_KEY
+    gateway_models=$("$cyclo" --state-root "$state_root" models)
+    printf '%s\n' "$gateway_models" | grep -F 'release-smoke/' >/dev/null \
+        || fail "gateway login did not reload the live catalogue"
+    "$cyclo" --state-root "$state_root" gateway rename \
+        release-smoke release-renamed
+    gateway_models=$("$cyclo" --state-root "$state_root" models)
+    printf '%s\n' "$gateway_models" | grep -F 'release-renamed/' >/dev/null \
+        || fail "gateway rename did not reload the live catalogue"
+    if printf '%s\n' "$gateway_models" | grep -F 'release-smoke/' >/dev/null; then
+        fail "gateway rename retained the old catalogue prefix"
+    fi
+    "$cyclo" --state-root "$state_root" gateway logout release-renamed
+    "$cyclo" --state-root "$state_root" usage >/dev/null
 
     "$cyclo" --state-root "$state_root" gateway destroy-store \
         --confirm "$runtime_volume"

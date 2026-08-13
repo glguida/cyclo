@@ -11,14 +11,16 @@ from cyclo.state import StateStore
 from cyclo.team.admin import TaskAdmin, _bind, read_task_specification
 
 
-class FakeImages:
+class FakeTools:
     def __init__(self) -> None:
-        self.calls: list[tuple[list[str], dict[str, object]]] = []
+        self.commands: list[tuple[list[str], dict[str, object]]] = []
+        self.cleanups: list[tuple[str, str]] = []
 
-    def command(self, arguments, **options):
-        self.calls.append((list(arguments), dict(options)))
-        if arguments[:3] == ["container", "ls", "--all"]:
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+    def remove_abandoned_containers(self, label: str, owner: str) -> None:
+        self.cleanups.append((label, owner))
+
+    def run_container(self, arguments, **options):
+        self.commands.append((["run", *arguments], dict(options)))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
 
@@ -42,8 +44,8 @@ def test_task_tool_runs_with_only_queue_and_spec_authority(
         image="sha256:" + "a" * 64,
     )
     admin = TaskAdmin(store, instance)
-    images = FakeImages()
-    admin.images = images
+    tools = FakeTools()
+    admin.tools = tools
 
     assert (
         admin.run(
@@ -54,7 +56,7 @@ def test_task_tool_runs_with_only_queue_and_spec_authority(
         == 0
     )
 
-    command, options = images.calls[-1]
+    command, options = tools.commands[-1]
     assert command[:2] == ["run", "--rm"]
     assert "--read-only" in command
     assert ["--user", f"{os.getuid()}:{os.getgid()}"] == command[
@@ -78,7 +80,7 @@ def test_task_tool_runs_with_only_queue_and_spec_authority(
         "uart",
         "/run/cyclo/queue-spec.md",
     ]
-    assert options == {"check": False, "capture": False}
+    assert options == {"capture": False}
     staged_source = specification_mount.split("src=", 1)[1].split(",", 1)[0]
     assert not Path(staged_source).exists()
 
@@ -124,12 +126,12 @@ def test_task_tool_receives_only_its_required_queue_authority(
         store,
         SimpleNamespace(id="demo", image="sha256:" + "a" * 64),
     )
-    images = FakeImages()
-    admin.images = images
+    tools = FakeTools()
+    admin.tools = tools
 
     assert admin.run(tool) == 0
 
-    command, _options = images.calls[-1]
+    command, _options = tools.commands[-1]
     mounts = [
         command[index + 1]
         for index, value in enumerate(command)
@@ -157,8 +159,8 @@ def test_job_create_receives_read_only_task_and_writable_job_queues(
         store,
         SimpleNamespace(id="demo", image="sha256:" + "a" * 64),
     )
-    images = FakeImages()
-    admin.images = images
+    tools = FakeTools()
+    admin.tools = tools
 
     assert admin.run(
         "job-create",
@@ -166,7 +168,7 @@ def test_job_create_receives_read_only_task_and_writable_job_queues(
         specification=b"Repair the link.\n",
     ) == 0
 
-    command, _options = images.calls[-1]
+    command, _options = tools.commands[-1]
     task_mount = next(
         command[index + 1]
         for index, value in enumerate(command)

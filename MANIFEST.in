@@ -25,6 +25,7 @@ include src/cyclo/components/__init__.py
 include src/cyclo/components/README.md
 graft src/cyclo/components/protocol/component
 graft src/cyclo/components/protocol/provider
+graft src/cyclo/components/protocol/gateway
 graft src/cyclo/components/gateway
 graft src/cyclo/components/passthrough
 graft src/cyclo/components/pooler
@@ -32,6 +33,7 @@ graft src/cyclo/components/openai
 graft src/cyclo/components/team
 prune src/cyclo/components/protocol/component/node_modules
 prune src/cyclo/components/protocol/provider/node_modules
+prune src/cyclo/components/protocol/gateway/node_modules
 prune src/cyclo/components/gateway/node_modules
 prune src/cyclo/components/passthrough/node_modules
 prune src/cyclo/components/pooler/node_modules

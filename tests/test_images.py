@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from cyclo.docker_cli import DockerCLI
 from cyclo.errors import CycloError
 from cyclo.images import Images
 
@@ -69,7 +70,7 @@ def test_bound_endpoint_overrides_ambient_docker_context(
     assert "DOCKER_CONTEXT" not in environment
 
 
-def test_command_bounds_failure_diagnostic_and_keeps_its_tail(
+def test_docker_transport_bounds_failure_diagnostic_and_keeps_its_tail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     output = "discarded-start\n" + "x" * 20_000 + "\nuseful-end"
@@ -81,7 +82,7 @@ def test_command_bounds_failure_diagnostic_and_keeps_its_tail(
     )
 
     with pytest.raises(CycloError) as captured:
-        Images().command(["build", "."])
+        DockerCLI().run(["build", "."])
 
     message = str(captured.value)
     assert len(message) < 17_000

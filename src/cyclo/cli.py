@@ -106,7 +106,7 @@ def host_config(store: StateStore) -> Path:
         return DEFAULT_HOST_CONFIG
     if store.host_config_scope == "local":
         return store.root / "host.conf"
-    raise CycloError("Cyclo realm has no host configuration scope")
+    raise CycloError("Cyclo runtime has no host configuration scope")
 
 
 def cyclo_runtime(
@@ -598,9 +598,9 @@ def cmd_shutdown(args: argparse.Namespace) -> int:
     runtime = cyclo_runtime(args, store)
     progress = _Progress("shutdown")
     with store.locked(bind_host_config=False):
-        with progress.step("remove all realm runtime components"):
+        with progress.step("remove all components from selected runtime"):
             runtime.shutdown()
-    print(f"shut down Cyclo realm: {store.root}")
+    print(f"shut down Cyclo runtime: {store.root}")
     return 0
 
 
@@ -965,9 +965,8 @@ def cmd_usage(args: argparse.Namespace) -> int:
     store = state_store(args)
     runtime = cyclo_runtime(args, store)
     progress = _Progress("usage")
-    with store.locked():
-        with progress.step("read gateway usage"):
-            report = GatewayAdmin(runtime).usage()
+    with progress.step("read gateway usage"):
+        report = GatewayAdmin(runtime).usage()
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
@@ -1095,20 +1094,16 @@ def cmd_gateway(args: argparse.Namespace) -> int:
     admin = GatewayAdmin(runtime)
     action = args.gateway_action
     if action == "providers":
-        with store.locked():
-            print(admin.providers())
+        print(admin.providers())
         return 0
     if action == "login":
-        with store.locked():
-            admin.login(_gateway_login_arguments(args))
+        admin.login(_gateway_login_arguments(args))
         return 0
     if action == "logout":
-        with store.locked():
-            admin.logout(args.account)
+        admin.logout(args.account)
         return 0
     if action == "rename":
-        with store.locked():
-            admin.rename(args.account, args.new_account)
+        admin.rename(args.account, args.new_account)
         return 0
     if action == "status":
         status = runtime.status()
@@ -1161,7 +1156,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     failures.extend(state_errors)
     try:
         runtime = cyclo_runtime(args, store)
-        version = runtime.dcomp.version()
+        version = runtime.dcomp.require_compatible()
         print(f"ok  dcomp {version.version} (API {version.api_version})")
         status = runtime.status()
     except CycloError as exc:
@@ -1275,15 +1270,16 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
         "--state-root",
         default=os.environ.get("CYCLO_STATE_ROOT"),
         help=(
-            "private Cyclo realm directory using STATE_ROOT/host.conf"
+            "use the private Cyclo runtime stored at STATE_ROOT, including "
+            "STATE_ROOT/host.conf"
         ),
     )
     selection.add_argument(
         "--local",
         action="store_true",
         help=(
-            "use the current user's private XDG realm and its host.conf "
-            "instead of the shared host realm"
+            "use the current user's private XDG runtime and its host.conf "
+            "instead of the default shared runtime"
         ),
     )
 
@@ -1411,7 +1407,7 @@ def build_parser() -> argparse.ArgumentParser:
     stop.set_defaults(func=cmd_stop)
     shutdown = commands.add_parser(
         "shutdown",
-        help="remove every runtime component in the selected realm",
+        help="shut down every component in the selected Cyclo runtime",
     )
     shutdown.set_defaults(func=cmd_shutdown)
     forget = commands.add_parser(
@@ -1556,7 +1552,7 @@ def build_parser() -> argparse.ArgumentParser:
     key.add_argument(
         "--api-key-stdin",
         action="store_true",
-        help="read API key from standard input",
+        help="select API-key setup (piped stdin supplies one key)",
     )
     login.set_defaults(func=cmd_gateway)
     logout = gateway_commands.add_parser(
@@ -1581,7 +1577,7 @@ def build_parser() -> argparse.ArgumentParser:
         selected.set_defaults(func=cmd_gateway)
     destroy = gateway_commands.add_parser(
         "destroy-store",
-        help="irreversibly delete credentials and usage history",
+        help="irreversibly delete credentials, model cache, and usage history",
     )
     destroy.add_argument("--confirm", required=True, metavar="VOLUME")
     destroy.set_defaults(func=cmd_gateway)

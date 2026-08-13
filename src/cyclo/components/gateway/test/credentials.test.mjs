@@ -4,158 +4,173 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createCredentialResolver } from "../src/credentials.mjs";
-
-function providerWithOAuth(oauth) {
-  return {
-    auth: {
-      oauth: {
-        login() {},
-        ...oauth,
-      },
-    },
-  };
-}
+import {
+  createAccountCredentialStore,
+  credentialSecretValues,
+  readCredentialAccounts,
+} from "../src/credentials.mjs";
 
 async function credentialFixture(t, store) {
   const root = await mkdtemp(join(tmpdir(), "cyclo-gateway-credentials-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const authPath = join(root, "auth.json");
-  await writeFile(authPath, `${JSON.stringify(store)}\n`, { mode: 0o600 });
-  return authPath;
+  const path = join(root, "auth.json");
+  if (store !== undefined) {
+    await writeFile(path, `${JSON.stringify(store)}\n`, { mode: 0o600 });
+  }
+  return path;
 }
 
-test("API keys are read dynamically and legacy records remain compatible", async (t) => {
-  const authPath = await credentialFixture(t, {
+test("the account projection preserves Pi credentials and legacy provider names", async (t) => {
+  const path = await credentialFixture(t, {
     openai: { type: "api_key", key: "first-secret" },
-  });
-  const resolver = createCredentialResolver({ authPath, getProvider: () => undefined });
-  const route = { account: "openai", provider: "openai" };
-  const first = await resolver.resolve(route);
-  assert.deepEqual(first, {
-    apiKey: "first-secret",
-    secretValues: ["first-secret"],
+    work: {
+      type: "api_key",
+      provider: "cloudflare-ai-gateway",
+      key: "cloudflare-secret",
+      env: {
+        CLOUDFLARE_ACCOUNT_ID: "account",
+        CLOUDFLARE_GATEWAY_ID: "gateway",
+      },
+    },
   });
 
-  await writeFile(authPath, JSON.stringify({
-    openai: { type: "api_key", key: "second-secret" },
-  }));
-  const second = await resolver.resolve(route);
-  assert.deepEqual(second, {
-    apiKey: "second-secret",
-    secretValues: ["second-secret"],
+  assert.deepEqual(readCredentialAccounts(path).map(({ account, provider }) => ({
+    account,
+    provider,
+  })), [
+    { account: "openai", provider: "openai" },
+    { account: "work", provider: "cloudflare-ai-gateway" },
+  ]);
+  const store = createAccountCredentialStore({
+    path,
+    account: "work",
+    provider: "cloudflare-ai-gateway",
   });
-  assert.equal(Object.isFrozen(second), true);
-  assert.equal(Object.isFrozen(second.secretValues), true);
+  assert.deepEqual(await store.read("cloudflare-ai-gateway"), {
+    type: "api_key",
+    key: "cloudflare-secret",
+    env: {
+      CLOUDFLARE_ACCOUNT_ID: "account",
+      CLOUDFLARE_GATEWAY_ID: "gateway",
+    },
+  });
+  assert.deepEqual(await store.list(), [{
+    providerId: "cloudflare-ai-gateway",
+    type: "api_key",
+  }]);
 });
 
-test("separate resolvers serialize OAuth refresh and reuse the winner", async (t) => {
-  const authPath = await credentialFixture(t, {
+test("Pi modify replaces one account without touching another", async (t) => {
+  const path = await credentialFixture(t, {
+    personal: { type: "api_key", provider: "openai", key: "untouched" },
+  });
+  const store = createAccountCredentialStore({
+    path,
+    account: "work",
+    provider: "openai",
+  });
+
+  await store.modify("openai", async () => ({
+    type: "api_key",
+    key: "work-secret",
+  }));
+  const document = JSON.parse(await readFile(path, "utf8"));
+  assert.deepEqual(document.personal, {
+    type: "api_key",
+    provider: "openai",
+    key: "untouched",
+  });
+  assert.deepEqual(document.work, {
+    type: "api_key",
+    key: "work-secret",
+    provider: "openai",
+  });
+});
+
+test("separate account projections serialize Pi's OAuth refresh mutation", async (t) => {
+  const path = await credentialFixture(t, {
     work: {
       type: "oauth",
       provider: "openai-codex",
-      access: "expired-access",
+      access: "expired",
       refresh: "refresh-secret",
       expires: 1,
-      retained: "value",
     },
+  });
+  const make = () => createAccountCredentialStore({
+    path,
+    account: "work",
+    provider: "openai-codex",
   });
   let refreshes = 0;
-  const oauth = {
-    async refresh() {
-      refreshes += 1;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      return {
-        access: "fresh-access",
-        refresh: "fresh-refresh",
-        expires: Date.now() + 3_600_000,
-      };
-    },
-    toAuth(credential) {
-      return { apiKey: `api:${credential.access}` };
-    },
-  };
-  const make = () => createCredentialResolver({
-    authPath,
-    getProvider: (provider) => provider === "openai-codex"
-      ? providerWithOAuth(oauth)
-      : undefined,
+  const refresh = (store) => store.modify("openai-codex", async (current) => {
+    if (current.expires > 1) return undefined;
+    refreshes += 1;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return {
+      ...current,
+      access: "fresh",
+      refresh: "fresh-refresh",
+      expires: Date.now() + 3_600_000,
+    };
   });
-  const route = { account: "work", provider: "openai-codex" };
-  const [left, right] = await Promise.all([make().resolve(route), make().resolve(route)]);
 
+  const [left, right] = await Promise.all([refresh(make()), refresh(make())]);
   assert.equal(refreshes, 1);
-  assert.equal(left.apiKey, "api:fresh-access");
-  assert.equal(right.apiKey, "api:fresh-access");
-  const stored = JSON.parse(await readFile(authPath, "utf8"));
-  assert.equal(stored.work.retained, "value");
-  assert.equal(stored.work.provider, "openai-codex");
-  assert.equal(stored.work.access, "fresh-access");
+  assert.equal(left.access, "fresh");
+  assert.equal(right.access, "fresh");
 });
 
-test("a route cannot consume an account that changed provider", async (t) => {
-  const authPath = await credentialFixture(t, {
+test("the account projection rejects a different Pi provider id", async (t) => {
+  const path = await credentialFixture(t, {
     work: { type: "api_key", provider: "anthropic", key: "secret" },
   });
-  const { resolve } = createCredentialResolver({ authPath, getProvider: () => undefined });
-  await assert.rejects(
-    resolve({ account: "work", provider: "openai" }),
-    /no longer belongs/u,
-  );
+  const store = createAccountCredentialStore({
+    path,
+    account: "work",
+    provider: "anthropic",
+  });
+  await assert.rejects(store.read("openai"), /belongs to provider anthropic/u);
 });
 
-test("partial OAuth records fail health checks and resolution", async (t) => {
-  const authPath = await credentialFixture(t, {
-    work: {
-      type: "oauth",
-      provider: "openai-codex",
-      access: "access-without-refresh-or-expiry",
-    },
+test("Pi credential payloads remain opaque to the account store", async (t) => {
+  const path = await credentialFixture(t);
+  const store = createAccountCredentialStore({
+    path,
+    account: "bedrock",
+    provider: "amazon-bedrock",
   });
-  const oauth = { refresh() {}, toAuth() {} };
-  const resolver = createCredentialResolver({
-    authPath,
-    getProvider: () => providerWithOAuth(oauth),
+  await store.modify("amazon-bedrock", async () => ({ type: "api_key" }));
+  assert.deepEqual(await store.read("amazon-bedrock"), { type: "api_key" });
+
+  await store.modify("amazon-bedrock", async () => ({
+    type: "api_key",
+    env: { "provider-owned-field": "value" },
+  }));
+  assert.deepEqual(await store.read("amazon-bedrock"), {
+    type: "api_key",
+    env: { "provider-owned-field": "value" },
   });
-  const route = { account: "work", provider: "openai-codex" };
-  assert.throws(() => resolver.check([route]), /complete OAuth credential/u);
-  await assert.rejects(resolver.resolve(route), /complete OAuth credential/u);
+
+  await store.modify("amazon-bedrock", async () => ({
+    type: "oauth",
+    access: "permanent-key",
+    refresh: "",
+    expires: Number.MAX_SAFE_INTEGER,
+  }));
+  assert.equal((await store.read("amazon-bedrock")).refresh, "");
 });
 
-test("OAuth may derive an account-specific native model route", async (t) => {
-  const authPath = await credentialFixture(t, {
-    copilot: {
-      type: "oauth",
-      provider: "github-copilot",
-      access: "fresh-access",
-      refresh: "refresh-secret",
-      expires: Date.now() + 3_600_000,
-    },
-  });
-  const oauth = {
-    refresh() {},
-    toAuth: ({ access }) => ({
-      apiKey: access,
-      baseUrl: "https://api.account.example/v1",
-      headers: { "x-account": "copilot" },
-    }),
-  };
-  const resolver = createCredentialResolver({
-    authPath,
-    getProvider: () => providerWithOAuth(oauth),
-  });
-  const resolved = await resolver.resolve({
-    account: "copilot",
-    provider: "github-copilot",
-    rawModel: {
-      id: "model",
-      provider: "github-copilot",
-      api: "openai-responses",
-      baseUrl: "https://default.example/v1",
-    },
-  });
-  assert.equal(resolved.effectiveModel.baseUrl, "https://api.account.example/v1");
-  assert.equal(resolved.effectiveModel.headers["x-account"], "copilot");
-  assert.equal(resolved.apiKey, "fresh-access");
-  assert.deepEqual(resolved.secretValues, ["fresh-access", "copilot"]);
+test("the response guard receives only credential secret values", () => {
+  assert.deepEqual(credentialSecretValues({
+    type: "oauth",
+    access: "access-secret",
+    refresh: "refresh-secret",
+    expires: 1,
+  }), ["access-secret"]);
+  assert.deepEqual(credentialSecretValues({
+    type: "api_key",
+    key: "api-secret",
+    env: { ACCOUNT_ID: "non-secret-routing-value" },
+  }), ["api-secret"]);
 });

@@ -2,18 +2,31 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import select
 import shutil
 import subprocess
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping, TextIO
+from typing import Iterable, Iterator, Mapping, TextIO
 
 from .errors import CycloError
 from .state import StateStore
 
 
 DCOMP_API_VERSION = 1
+DCOMP_MIN_VERSION = "0.1.2"
 DCOMP_EXECUTABLE_ENV = "CYCLO_DCOMP"
+_DCOMP_MIN_VERSION_CORE = (0, 1, 2)
+_SEMANTIC_VERSION_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\."
+    r"(0|[1-9][0-9]*)\."
+    r"(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 
 
 @dataclass(frozen=True)
@@ -86,10 +99,10 @@ class DCompClient:
         bound_endpoint = store.bound_docker_endpoint
         if bound_endpoint is not None:
             self._environment["DOCKER_HOST"] = bound_endpoint
-            # A selected Docker context must not override the realm's
-            # durable daemon binding.
+            # A selected Docker context must not override this Cyclo
+            # runtime's durable daemon binding.
             self._environment.pop("DOCKER_CONTEXT", None)
-        self._compatible = False
+        self._compatible_version: DCompVersion | None = None
 
     def bind_docker(self, endpoint: str) -> None:
         """Pin every later DComp command to Cyclo's durable Docker endpoint."""
@@ -116,15 +129,15 @@ class DCompClient:
         return DCompVersion(version=version, api_version=api_version)
 
     def check(self, system_file: str | os.PathLike[str]) -> None:
-        self._require_compatible()
+        self.require_compatible()
         self._run(["check", os.fspath(system_file)], action="check")
 
     def up(self, system_file: str | os.PathLike[str]) -> None:
-        self._require_compatible()
+        self.require_compatible()
         self._run(["up", os.fspath(system_file)], action="up")
 
     def status(self, name: str) -> DCompStatus:
-        self._require_compatible()
+        self.require_compatible()
         process = self._run(
             ["status", "--json", name],
             action="status",
@@ -155,7 +168,7 @@ class DCompClient:
     def volume(self, system: str, component: str, logical_name: str) -> str:
         """Resolve one verified DComp-owned volume to its opaque Docker name."""
 
-        self._require_compatible()
+        self.require_compatible()
         process = self._run(
             ["volume", "--json", system, component, logical_name],
             action="volume",
@@ -206,7 +219,7 @@ class DCompClient:
         return name
 
     def restart(self, name: str, *components: str) -> None:
-        self._require_compatible()
+        self.require_compatible()
         self._run(
             ["restart", name, *components],
             action="restart",
@@ -219,7 +232,7 @@ class DCompClient:
         follow: bool = False,
         output: TextIO | None = None,
     ) -> None:
-        self._require_compatible()
+        self.require_compatible()
         arguments = ["logs"]
         if follow:
             arguments.append("--follow")
@@ -231,21 +244,95 @@ class DCompClient:
             stdout=output,
         )
 
+    @contextmanager
+    def attach(
+        self,
+        system: str,
+        component: str,
+        *,
+        input_data: str | None = None,
+        ready_timeout: float = 10.0,
+    ) -> Iterator[None]:
+        """Attach this process's fd 0/1/2 to one verified DComp component."""
+
+        self.require_compatible()
+        if (
+            not isinstance(ready_timeout, (int, float))
+            or isinstance(ready_timeout, bool)
+            or not 0 < ready_timeout < float("inf")
+        ):
+            raise CycloError("DComp attachment timeout must be positive and finite")
+        ready_read, ready_write = os.pipe()
+        command = [
+            self.executable,
+            "--state-root",
+            os.fspath(self.state_root),
+            "attach",
+            "--ready-fd",
+            str(ready_write),
+            system,
+            component,
+        ]
+        process: subprocess.Popen[bytes] | None = None
+        try:
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE if input_data is not None else None,
+                    stdout=None,
+                    stderr=None,
+                    env=self._environment,
+                    pass_fds=(ready_write,),
+                )
+            except (ValueError, OSError) as exc:
+                raise CycloError(f"cannot run dcomp attach: {exc}") from exc
+            finally:
+                os.close(ready_write)
+                ready_write = -1
+            if process.stdin is not None:
+                assert input_data is not None
+                try:
+                    process.stdin.write(input_data.encode("utf-8"))
+                    process.stdin.flush()
+                except (BrokenPipeError, OSError) as exc:
+                    raise CycloError(
+                        "dcomp attach closed before accepting standard input"
+                    ) from exc
+            _wait_attachment_ready(
+                process,
+                ready_read,
+                float(ready_timeout),
+            )
+            yield
+        finally:
+            if ready_write >= 0:
+                os.close(ready_write)
+            os.close(ready_read)
+            if process is not None:
+                if process.stdin is not None:
+                    try:
+                        process.stdin.close()
+                    except (BrokenPipeError, OSError):
+                        pass
+                _stop_attachment(process)
+
     def down(self, name: str) -> None:
-        self._require_compatible()
+        self.require_compatible()
         self._run(["down", name], action="down")
 
     def resume(self, name: str) -> None:
-        self._require_compatible()
+        self.require_compatible()
         self._run(["resume", name], action="resume")
 
     def abort(self, name: str) -> None:
-        self._require_compatible()
+        self.require_compatible()
         self._run(["abort", name], action="abort")
 
-    def _require_compatible(self) -> None:
-        if self._compatible:
-            return
+    def require_compatible(self) -> DCompVersion:
+        """Require the machine API and lifecycle semantics Cyclo depends on."""
+
+        if self._compatible_version is not None:
+            return self._compatible_version
         version = self.version()
         if version.api_version != DCOMP_API_VERSION:
             raise CycloError(
@@ -253,7 +340,13 @@ class DCompClient:
                 f"need {DCOMP_API_VERSION}, found {version.api_version} "
                 f"in dcomp {version.version}"
             )
-        self._compatible = True
+        if not _meets_minimum_version(version.version):
+            raise CycloError(
+                f"dcomp {version.version} is too old; Cyclo requires dcomp "
+                f">= {DCOMP_MIN_VERSION} (machine API {DCOMP_API_VERSION})"
+            )
+        self._compatible_version = version
+        return version
 
     def _run(
         self,
@@ -313,6 +406,76 @@ def _find_executable(environment: Mapping[str, str]) -> str:
             "executable"
         )
     return os.path.realpath(executable)
+
+
+def _wait_attachment_ready(
+    process: subprocess.Popen[bytes],
+    descriptor: int,
+    timeout: float,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        status = process.poll()
+        if status is not None:
+            raise CycloError(
+                _command_failure("attach", status, "attachment ended before ready")
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CycloError("dcomp attach timed out before Docker was ready")
+        try:
+            readable, _, _ = select.select([descriptor], [], [], remaining)
+        except (OSError, ValueError) as exc:
+            raise CycloError(f"cannot wait for dcomp attachment: {exc}") from exc
+        if not readable:
+            raise CycloError("dcomp attach timed out before Docker was ready")
+        try:
+            marker = os.read(descriptor, 1)
+        except OSError as exc:
+            raise CycloError(f"cannot read dcomp attachment readiness: {exc}") from exc
+        if marker == b"\x01":
+            return
+        if not marker:
+            try:
+                status = process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                status = process.poll()
+            detail = "attachment ended before ready"
+            raise CycloError(
+                _command_failure(
+                    "attach",
+                    status if status is not None else 1,
+                    detail,
+                )
+            )
+        raise CycloError("dcomp attach returned an invalid readiness marker")
+
+
+def _stop_attachment(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.wait(timeout=5.0)
+        except subprocess.TimeoutExpired as exc:
+            raise CycloError("dcomp attach did not stop") from exc
+
+
+def _meets_minimum_version(value: str) -> bool:
+    match = _SEMANTIC_VERSION_RE.fullmatch(value)
+    if match is None:
+        raise CycloError(
+            f"invalid dcomp version response: version is not semantic: {value!r}"
+        )
+    core = tuple(int(match.group(index)) for index in range(1, 4))
+    prerelease = match.group(4)
+    return core > _DCOMP_MIN_VERSION_CORE or (
+        core == _DCOMP_MIN_VERSION_CORE and prerelease is None
+    )
 
 
 def _command_detail(process: subprocess.CompletedProcess[str]) -> str:

@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from cyclo.dcomp import (
     DCOMP_API_VERSION,
+    DCOMP_MIN_VERSION,
     DCompClient,
     DCompComponentStatus,
     DCompNetworkStatus,
@@ -18,7 +21,9 @@ from cyclo.errors import CycloError
 from cyclo.state import StateStore
 
 
-VERSION = json.dumps({"version": "0.1.0", "api_version": DCOMP_API_VERSION})
+VERSION = json.dumps(
+    {"version": DCOMP_MIN_VERSION, "api_version": DCOMP_API_VERSION}
+)
 
 
 def status_json(*, operational: bool = True, name: str = "cyclo-test") -> str:
@@ -216,6 +221,84 @@ def test_rejects_incompatible_or_malformed_machine_version(
         client.check(tmp_path / "system.dcomp")
     with pytest.raises(CycloError, match="expected one JSON object"):
         client.check(tmp_path / "system.dcomp")
+
+
+@pytest.mark.parametrize("version", ("0.1.0", "0.1.1", "0.1.2-alpha.1"))
+def test_rejects_dcomp_below_required_minimum_before_stateful_use(
+    version: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_discovery(monkeypatch)
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_options: object):
+        commands.append(list(command))
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            json.dumps({"version": version, "api_version": DCOMP_API_VERSION}),
+            "",
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    state = tmp_path / "state"
+    client = DCompClient(StateStore(state), environment={"PATH": "/bin"})
+
+    with pytest.raises(CycloError, match=r"requires dcomp >= 0\.1\.2"):
+        client.up(tmp_path / "system.dcomp")
+
+    assert commands == [["/opt/dcomp/bin/dcomp", "version", "--json"]]
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("version", ("0.1.2", "0.1.2+local.2", "0.2.0"))
+def test_accepts_minimum_and_newer_semantic_dcomp_versions(
+    version: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_discovery(monkeypatch)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda command, **_options: subprocess.CompletedProcess(
+            command,
+            0,
+            json.dumps({"version": version, "api_version": DCOMP_API_VERSION}),
+            "",
+        ),
+    )
+    client = DCompClient(
+        StateStore(tmp_path / "state"),
+        environment={"PATH": "/bin"},
+    )
+
+    assert client.require_compatible().version == version
+
+
+def test_rejects_nonsemantic_dcomp_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_discovery(monkeypatch)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda command, **_options: subprocess.CompletedProcess(
+            command,
+            0,
+            json.dumps({"version": "release-1", "api_version": DCOMP_API_VERSION}),
+            "",
+        ),
+    )
+    client = DCompClient(
+        StateStore(tmp_path / "state"),
+        environment={"PATH": "/bin"},
+    )
+
+    with pytest.raises(CycloError, match="version is not semantic"):
+        client.require_compatible()
 
 
 def test_parses_typed_machine_status_and_accepts_degraded_exit_one(
@@ -489,6 +572,60 @@ def test_logs_stream_to_requested_output(
         ],
         output,
     )
+
+
+def test_attach_uses_inherited_ready_descriptor_and_keeps_secret_off_argv(
+    tmp_path: Path,
+) -> None:
+    executable = tmp_path / "fake-dcomp"
+    log = tmp_path / "attach.json"
+    executable.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, signal, sys, time\n"
+        "if sys.argv[1:] == ['version', '--json']:\n"
+        "    print(json.dumps({'version': '0.1.2', 'api_version': 1}))\n"
+        "    raise SystemExit(0)\n"
+        "args = sys.argv[1:]\n"
+        "fd = int(args[args.index('--ready-fd') + 1])\n"
+        "os.write(fd, b'\\x01')\n"
+        "os.close(fd)\n"
+        "value = sys.stdin.readline()\n"
+        "with open(os.environ['ATTACH_LOG'], 'w', encoding='utf-8') as stream:\n"
+        "    json.dump({'argv': args, 'stdin': value}, stream)\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))\n"
+        "while True:\n"
+        "    time.sleep(1)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    client = DCompClient(
+        StateStore(tmp_path / "state"),
+        environment={
+            "PATH": os.environ.get("PATH", ""),
+            "CYCLO_DCOMP": str(executable),
+            "ATTACH_LOG": str(log),
+        },
+    )
+
+    with client.attach(
+        "cyclo-test",
+        "gateway",
+        input_data="private\n",
+    ):
+        deadline = time.monotonic() + 2
+        while not log.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert log.exists()
+
+    document = json.loads(log.read_text(encoding="utf-8"))
+    assert document["argv"][:3] == [
+        "--state-root",
+        str(tmp_path / "state" / "dcomp"),
+        "attach",
+    ]
+    assert document["argv"][-2:] == ["cyclo-test", "gateway"]
+    assert document["stdin"] == "private\n"
+    assert "private" not in repr(document["argv"])
 
 
 def test_status_command_error_does_not_masquerade_as_degraded_state(

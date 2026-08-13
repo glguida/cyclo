@@ -1,53 +1,170 @@
 import { createInterface } from "node:readline/promises";
+import { dirname, join } from "node:path";
 import { stdin, stdout } from "node:process";
 import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 
-import { getApiProvider } from "@earendil-works/pi-ai/compat";
+import {
+  InMemoryCredentialStore,
+  InMemoryModelsStore,
+} from "@earendil-works/pi-ai";
 
-import { buildCatalogueForCredentials } from "./catalogue.mjs";
+import {
+  createAccountRuntime,
+  hasPublishableModel,
+} from "./catalogue.mjs";
+import { createAccountCredentialStore } from "./credentials.mjs";
+import {
+  createAccountModelsStore,
+  deleteAccountModels,
+} from "./models-store.mjs";
 import { createAuthInteraction } from "./oauth-ui.mjs";
-import { getPiProvider, getPiProviders } from "./pi-registry.mjs";
 import { routeName } from "./route-name.mjs";
-import { readJson, withFileLock, writeJsonAtomic } from "./store.mjs";
+
+const DEFAULT_AUTH_PATH = "/var/lib/cyclo-gateway/auth.json";
 
 export async function login(argv, options = {}) {
   const env = options.env ?? process.env;
   const input = options.input ?? stdin;
   const output = options.output ?? stdout;
-  const providerLookup = options.getProvider ?? getPiProvider;
-  const providers = options.providers ?? getPiProviders();
-  const apiProviderLookup = options.getApiProvider ?? getApiProvider;
+  const announce = options.announce ?? true;
+  const signal = options.signal;
+  const interactive = options.interactive ?? input.isTTY;
   const parsed = parseLoginArgs(argv);
-  const key = await resolveApiKey(parsed, { env, input, output });
   const account = parsed.account ?? parsed.provider;
-  const credential = key === undefined
-    ? await oauthLogin(parsed.provider, { input, output, providerLookup, providers })
-    : { type: "api_key", key };
-  const authPath = env.CYCLO_GATEWAY_AUTH_JSON ?? "/var/lib/cyclo-gateway/auth.json";
-  const modelsPath = env.CYCLO_GATEWAY_MODELS_JSON
-    ?? "/var/lib/cyclo-gateway/models.json";
-  const validateStore = options.validateStore ?? ((candidate) => {
-    const catalogue = buildCatalogueForCredentials({
-      credentials: candidate,
-      modelsPath,
-      providers,
-      getApiProvider: apiProviderLookup,
-    });
-    const usable = Object.values(catalogue.routes).some(
-      (route) => route.account === account,
-    );
-    if (!usable) {
+  const hasApiKeySource = parsed.apiKeyEnv !== undefined || parsed.apiKeyStdin;
+  const requestedAuthentication = loginAuthentication(options.authentication);
+  if (hasApiKeySource && requestedAuthentication === "oauth") {
+    throw new Error("API-key input cannot be used for OAuth login");
+  }
+  const staged = new InMemoryCredentialStore();
+  const stagedModels = new InMemoryModelsStore();
+  const authPath = env.CYCLO_GATEWAY_AUTH_JSON ?? DEFAULT_AUTH_PATH;
+  const modelsCachePath = env.CYCLO_GATEWAY_MODELS_CACHE_JSON
+    ?? join(dirname(authPath), "models-cache.json");
+  const runtime = createAccountRuntime({
+    account,
+    provider: parsed.provider,
+    authPath,
+    modelsCachePath,
+    credentialStore: staged,
+    modelsStore: stagedModels,
+    ...(options.getProvider === undefined ? {} : { getProvider: options.getProvider }),
+    ...(options.modelsFactory === undefined ? {} : { modelsFactory: options.modelsFactory }),
+  });
+  const authentication = requestedAuthentication
+    ?? (hasApiKeySource || typeof runtime.provider.auth.oauth?.login !== "function"
+      ? "api_key"
+      : "oauth");
+  const authMethod = authentication === "oauth"
+    ? runtime.provider.auth.oauth
+    : runtime.provider.auth.apiKey;
+  if (!authMethod || (authentication === "oauth" && typeof authMethod.login !== "function")) {
+    throw new Error(`provider ${parsed.provider} does not support ${authentication} login`);
+  }
+  const seed = hasApiKeySource
+    ? await apiKeySeed(parsed, { env, input, interactive, signal })
+    : undefined;
+  const terminalInteraction = createAuthInteraction({
+    ask: (question, promptSignal) => visibleQuestion(
+      input,
+      output,
+      question,
+      promptSignal,
+    ),
+    askSecret: (question, promptSignal) => hiddenQuestion(
+      input,
+      output,
+      question,
+      promptSignal,
+    ),
+    write: (message) => output.write(`${message}\n`),
+    signal,
+  });
+  const interaction = seed === undefined
+    ? terminalInteraction
+    : seededApiKeyInteraction(terminalInteraction, seed, parsed.provider);
+  let credential;
+  if (authentication === "api_key" && typeof authMethod.login !== "function") {
+    if (seed !== undefined) {
       throw new Error(
-        `provider ${parsed.provider} exposes no usable models for account ${account}`,
+        `provider ${parsed.provider} uses ambient authentication and does not accept an entered key`,
       );
     }
+    const configured = await runtime.models.checkAuth(parsed.provider, { signal });
+    if (!configured) {
+      throw new Error(
+        `provider ${parsed.provider} ambient authentication is not configured in the gateway`,
+      );
+    }
+    credential = { type: "api_key" };
+    await staged.modify(
+      parsed.provider,
+      async () => credential,
+      { signal },
+    );
+  } else {
+    credential = await runtime.models.login(
+      parsed.provider,
+      authentication,
+      interaction,
+    );
+  }
+  const refreshed = await runtime.models.refresh({
+    providers: [parsed.provider],
+    force: true,
+    signal,
   });
-  await storeCredential(authPath, account, {
-    ...credential,
+  if (refreshed.aborted) signal?.throwIfAborted();
+  const refreshError = refreshed.errors.get(parsed.provider);
+  if (refreshError) {
+    throw new Error(`provider ${parsed.provider} model discovery failed`, {
+      cause: refreshError,
+    });
+  }
+  const available = await runtime.models.getAvailable(parsed.provider, { signal });
+  if (!hasPublishableModel(runtime, available)) {
+    throw new Error(
+      `provider ${parsed.provider} exposes no usable models for account ${account}`,
+    );
+  }
+
+  const finalCredential = await staged.read(parsed.provider, { signal })
+    ?? credential;
+  const modelCache = await stagedModels.read(parsed.provider, { signal });
+  if (modelCache) {
+    await createAccountModelsStore({
+      path: modelsCachePath,
+      account,
+      provider: parsed.provider,
+    }).write(parsed.provider, modelCache, { signal });
+  } else {
+    try {
+      await deleteAccountModels({ path: modelsCachePath, account });
+    } catch {
+      // A cache for an old provider is non-authoritative and will be ignored.
+    }
+  }
+  const destination = createAccountCredentialStore({
+    path: authPath,
+    account,
     provider: parsed.provider,
-  }, validateStore);
-  output.write(`stored ${credential.type} credential for ${account}\n`);
+  });
+  await destination.modify(
+    parsed.provider,
+    async () => structuredClone(finalCredential),
+    { signal },
+  );
+  if (announce) output.write(`stored ${finalCredential.type} credential for ${account}\n`);
+  return { account, credentialType: finalCredential.type };
+}
+
+function loginAuthentication(value) {
+  if (value === undefined) return undefined;
+  if (value !== "oauth" && value !== "api_key") {
+    throw new TypeError("authentication must be oauth or api_key");
+  }
+  return value;
 }
 
 export function parseLoginArgs(argv) {
@@ -60,87 +177,78 @@ export function parseLoginArgs(argv) {
   };
   for (let index = 1; index < argv.length; index += 1) {
     const flag = argv[index];
-    if (flag === "--as") result.account = routeName(requireValue(argv, ++index, flag), "account name");
-    else if (flag === "--api-key-env") result.apiKeyEnv = requireValue(argv, ++index, flag);
-    else if (flag === "--api-key-stdin") result.apiKeyStdin = true;
-    else throw new Error(`unknown argument: ${flag}`);
+    if (flag === "--as") {
+      result.account = routeName(requireValue(argv, ++index, flag), "account name");
+    } else if (flag === "--api-key-env") {
+      result.apiKeyEnv = requireValue(argv, ++index, flag);
+    } else if (flag === "--api-key-stdin") {
+      result.apiKeyStdin = true;
+    } else {
+      throw new Error(`unknown argument: ${flag}`);
+    }
   }
   return result;
 }
 
-async function storeCredential(path, account, credential, validate) {
-  routeName(account, "account name");
-  if (typeof validate !== "function") {
-    throw new TypeError("credential validator must be a function");
-  }
-  await withFileLock(path, async () => {
-    const store = readJson(path) ?? {};
-    if (!store || typeof store !== "object" || Array.isArray(store)) {
-      throw new Error("credential store must be a JSON object");
-    }
-    const candidate = structuredClone(store);
-    candidate[account] = structuredClone(credential);
-    await validate(structuredClone(candidate));
-    writeJsonAtomic(path, candidate);
-  });
-}
-
-async function resolveApiKey(parsed, { env, input, output }) {
+async function apiKeySeed(parsed, {
+  env,
+  input,
+  interactive,
+  signal,
+}) {
   const sources = [
     parsed.apiKeyEnv !== undefined,
     parsed.apiKeyStdin,
   ].filter(Boolean).length;
-  if (sources > 1) throw new Error("use exactly one API-key source");
+  if (sources !== 1) throw new Error("use exactly one API-key source");
   if (parsed.apiKeyEnv !== undefined) {
     const value = env[parsed.apiKeyEnv];
-    if (!value) throw new Error(`environment variable ${parsed.apiKeyEnv} is empty or unset`);
+    if (!value) {
+      throw new Error(`environment variable ${parsed.apiKeyEnv} is empty or unset`);
+    }
     return value;
   }
-  if (!parsed.apiKeyStdin) return undefined;
-  if (input.isTTY) return hiddenQuestion(input, output, "Enter API key (hidden): ");
-  const chunks = [];
-  for await (const chunk of input) chunks.push(Buffer.from(chunk));
-  const value = Buffer.concat(chunks).toString("utf8").trim();
+  if (interactive) return undefined;
+  const value = await plainQuestion(input, signal);
   if (!value) throw new Error("no API key on stdin");
   return value;
 }
 
-async function oauthLogin(provider, { input, output, providerLookup, providers }) {
-  const selected = providerLookup(provider);
-  const oauth = selected?.auth?.oauth;
-  if (!oauth) {
-    if (selected) {
-      throw new Error(`provider ${provider} requires an API key`);
-    }
-    const choices = providers.filter((item) => item.auth?.oauth).map(({ id }) => id).join(", ");
-    throw new Error(`unknown provider ${provider}; OAuth providers: ${choices}`);
-  }
-  const credential = await oauth.login(createAuthInteraction({
-    ask: (question) => visibleQuestion(input, output, question),
-    askSecret: (question) => hiddenQuestion(input, output, question),
-    write: (message) => output.write(`${message}\n`),
-  }));
-  return { ...credential, type: "oauth" };
+function seededApiKeyInteraction(interaction, seed, provider) {
+  let consumed = false;
+  return Object.freeze({
+    signal: interaction.signal,
+    notify: interaction.notify,
+    async prompt(prompt) {
+      if (!consumed && prompt?.type === "secret") {
+        consumed = true;
+        return seed;
+      }
+      throw new Error(
+        `provider ${provider} requires interactive API-key setup; use a terminal`,
+      );
+    },
+  });
 }
 
-async function visibleQuestion(input, output, prompt) {
+async function visibleQuestion(input, output, prompt, signal) {
   const terminal = createInterface({ input, output });
   try {
-    return await terminal.question(prompt);
+    return await question(terminal, prompt, signal);
   } finally {
     terminal.close();
   }
 }
 
-async function hiddenQuestion(input, output, prompt) {
+async function hiddenQuestion(input, output, prompt, signal) {
   output.write(prompt);
   const muted = new Writable({
     write(_chunk, _encoding, callback) { callback(); },
   });
   const terminal = createInterface({ input, output: muted, terminal: true });
   try {
-    const value = (await terminal.question("")).trim();
-    if (!value) throw new Error("no API key entered");
+    const value = (await question(terminal, "", signal)).trim();
+    if (!value) throw new Error("no value entered");
     return value;
   } finally {
     terminal.close();
@@ -148,9 +256,28 @@ async function hiddenQuestion(input, output, prompt) {
   }
 }
 
+async function plainQuestion(input, signal) {
+  const muted = new Writable({
+    write(_chunk, _encoding, callback) { callback(); },
+  });
+  const terminal = createInterface({ input, output: muted, terminal: false });
+  try {
+    return (await question(terminal, "", signal)).trim();
+  } finally {
+    terminal.close();
+  }
+}
+
+function question(terminal, prompt, signal) {
+  if (signal === undefined) return terminal.question(prompt);
+  return terminal.question(prompt, { signal });
+}
+
 function requireValue(argv, index, flag) {
   const value = argv[index];
-  if (value === undefined || value.startsWith("-")) throw new Error(`${flag} requires a value`);
+  if (value === undefined || value.startsWith("-")) {
+    throw new Error(`${flag} requires a value`);
+  }
   return value;
 }
 

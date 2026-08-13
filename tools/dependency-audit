@@ -13,6 +13,7 @@ from typing import Any
 
 PACKAGES = (
     "components/protocol/component",
+    "components/protocol/gateway",
     "components/protocol/provider",
     "components/gateway",
     "components/passthrough",

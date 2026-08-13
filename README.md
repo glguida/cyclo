@@ -1,4 +1,4 @@
-<img src="docs/assets/banner.svg" alt="cyclo — Agentic systems, in a Git loop. A local-first agent runtime. V0.2.5, MIT, Linux, Python 3.10+, DComp." width="100%">
+<img src="docs/assets/banner.svg" alt="cyclo — Agentic systems, in a Git loop. A local-first agent runtime. V0.2.6, MIT, Linux, Python 3.10+, DComp." width="100%">
 
 Cyclo runs Git-defined agent teams against explicitly mounted projects. A
 credential gateway owns provider logins, optional provider components transform
@@ -6,9 +6,10 @@ or route model traffic, optional host edge components expose terminal APIs, and
 each team runs as an isolated component with its own durable AgentWS queue.
 
 Cyclo uses [DComp](https://github.com/glguida/dcomp) for Docker lifecycle and
-component links. Cyclo builds images and compiles one realm-wide DComp system;
-DComp reconciles its containers, networks, volumes, and crash-recovery state.
-Neither program is in the inference data path after startup.
+component links. Cyclo builds images and compiles one DComp system for the
+selected Cyclo runtime; DComp reconciles its containers, networks, volumes,
+and crash-recovery state. Neither program is in the inference data path after
+startup.
 
 ## 01 · Requirements
 
@@ -16,7 +17,7 @@ Neither program is in the inference data path after startup.
 - Python 3.10 or newer;
 - Git;
 - a local Docker Engine reachable through a Unix socket; and
-- a `dcomp` executable with machine API version 1.
+- DComp 0.1.2 or newer with machine API version 1.
 
 Install DComp on `PATH`, or set `CYCLO_DCOMP` to its executable. Verify the
 machine interface before using Cyclo:
@@ -31,14 +32,17 @@ who owns the project files and may access Docker.
 Cyclo 0.2 is a fresh-install boundary. It does not import Cyclo 0.1 state or
 Docker resources.
 
-## 02 · First shared realm
+## 02 · Default shared runtime
 
-Install the Python package. The default realm uses exactly these paths:
+Install the Python package. The default runtime uses exactly these paths:
 
 | Path | Purpose |
 |---|---|
 | `/etc/cyclo/host.conf` | Provider and host-component configuration |
-| `/var/lib/cyclo/` | Realm state |
+| `/var/lib/cyclo/` | Cyclo runtime state |
+
+A Cyclo runtime is one canonical state root together with its host
+configuration, DComp system, gateway credentials, and persisted teams.
 
 Cyclo does not prescribe, inspect, or rewrite their ownership, group, numeric
 mode, or ACLs. It attempts to create and write the selected state path. If the
@@ -61,22 +65,26 @@ sudoedit /etc/cyclo/host.conf
 ```
 
 The file may be empty, which routes teams directly to the gateway. Teams are
-not entries in `host.conf`; `cyclo run` records them in the selected realm.
+not entries in `host.conf`; `cyclo run` records them in the selected runtime.
 
 Inspect login providers, authenticate, and list the resulting models:
 
 ```sh
+cyclo repair
 cyclo gateway providers
 cyclo gateway login openai-codex --as codex-work
 cyclo models
 cyclo doctor
 ```
 
-Login stores credentials in the gateway's private Docker volume and restarts
-the gateway so the new catalogue is visible. In a fresh realm Cyclo
-creates only that fixed gateway/store boundary first; unrelated host-component
-or team failures cannot block login. API keys and OAuth sessions are never
-mounted into provider or team components.
+`cyclo repair` creates or reconciles the runtime, including the gateway. Gateway
+interface commands are deliberately observational with respect to lifecycle:
+an absent or unverified gateway requires `cyclo repair`, while an existing
+stopped or unhealthy gateway can be recovered with `cyclo gateway restart`.
+The interface commands do neither operation themselves. Login runs inside the
+existing gateway component, stores credentials in its private Docker volume,
+and reloads the live catalogue without restarting it. API keys and OAuth
+sessions are never mounted into provider or team components.
 
 Rename or remove one stored account without touching the others:
 
@@ -85,8 +93,9 @@ cyclo gateway rename codex-work codex-personal
 cyclo gateway logout codex-personal
 ```
 
-Both operations restart only the gateway. Logout deletes Cyclo's local stored
-credential; it does not revoke the token or session at the upstream provider.
+Both operations update the running gateway atomically without restarting it.
+Logout deletes Cyclo's local stored credential; it does not revoke the token or
+session at the upstream provider.
 
 ## 03 · Provider composition
 
@@ -139,12 +148,12 @@ provider pool pooler upstream=gateway.provider -- account-a/model account-b/mode
 The latter adds `pool/balanced`. Failover occurs only for typed pre-stream
 resource exhaustion; the pooler never replays after emitting a response.
 
-Cyclo uses stable realm/version tags for built gateway, Provider, and
-team images. Whenever an operation needs one, Cyclo invokes `docker build` with
-the real source context and lets Docker apply `.dockerignore` and its native
-layer cache. Cyclo captures the build output, inspects the resulting immutable
-image ID, and gives only that ID to DComp. It keeps no source-digest cache or
-build history.
+Cyclo uses stable tags scoped to the runtime ID and Cyclo version for built
+gateway, Provider, and team images. Whenever an operation needs one, Cyclo
+invokes `docker build` with the real source context and lets Docker apply
+`.dockerignore` and its native layer cache. Cyclo captures the build output,
+inspects the resulting immutable image ID, and gives only that ID to DComp. It
+keeps no source-digest cache or build history.
 
 DComp gives each direct interface link a private internal TCP network.
 Components receive only the targets for their declared inputs, such as
@@ -237,26 +246,28 @@ may claim and its `roles/ROLE.md` instructions. Several agents may share a role.
 Task coordination authority belongs to role `planner`.
 
 Use `cyclo refresh` to re-read running projects and teams, rebuild their images,
-and apply the resulting realm-wide DComp system. Use `cyclo stop`,
+and apply the selected runtime's DComp system. Use `cyclo stop`,
 `cyclo start`, and `cyclo forget` for durable instance intent. `cyclo repair`
 runs the required host Docker builds and reapplies current host configuration
 plus persisted instance intent. DComp resumes an interrupted matching target
 or safely supersedes a stale target as part of `up`.
 
-`cyclo shutdown` removes every container and transient network in the selected
-realm while preserving its instance intent and persistent volumes. Select a
-private realm directly, without supplying its internal DComp system name:
+`cyclo shutdown` safely clears any interrupted DComp operation, then removes
+every deployed component and transient network in the selected Cyclo runtime
+while preserving its instance intent and persistent volumes.
+Select a private runtime directly, without supplying its internal DComp system
+name:
 
 ```sh
 cyclo shutdown --state-root ~/.local/state/cyclo-work
 ```
 
-The command verifies that no realm components remain. A later `cyclo repair`
+The command verifies that no components remain. A later `cyclo repair`
 recreates the runtime from the preserved configuration and intent.
 
 ## 05 · Runtime model
 
-One canonical state root defines one Cyclo realm and one DComp system:
+One canonical state root defines one Cyclo runtime and one DComp system:
 
 ```text
 Cyclo CLI
@@ -269,8 +280,9 @@ Cyclo CLI
   └── owns containers, link networks, volumes, and operation recovery
 ```
 
-The gateway and outer Provider have explicitly published loopback endpoints for
-host administration and model discovery. Team dashboards are published on the
+The gateway and outer Provider have explicitly published loopback endpoints.
+Cyclo uses the gateway endpoint for Discovery, Usage, and Admin and the outer
+Provider endpoint for model discovery. Team dashboards are published on the
 address requested by `cyclo run`; the default is `127.0.0.1`. Normal teams have
 external network access. `--offline` removes that access and the dashboard
 publication while retaining the private Provider link.
@@ -279,20 +291,20 @@ The configured outer Provider is the only route. A failed component remains
 inspectable through `cyclo component status` and makes the system
 non-operational until it is fixed or removed from `host.conf`.
 
-## 06 · Local and alternate realms
+## 06 · Local and alternate runtimes
 
-`--local` selects a self-contained private realm at
+`--local` selects a self-contained private runtime at
 `${XDG_STATE_HOME:-$HOME/.local/state}/cyclo`. Its configuration is
 `${XDG_STATE_HOME:-$HOME/.local/state}/cyclo/host.conf`; its gateway logins,
 Provider graph, teams, queues, and DComp system are all independent of the
-shared host realm:
+default shared runtime:
 
 ```sh
 cyclo --local doctor
 # configuration: ${XDG_STATE_HOME:-$HOME/.local/state}/cyclo/host.conf
 ```
 
-For a self-contained private realm with its own host configuration, select an
+For a self-contained private runtime with its own host configuration, select an
 explicit root:
 
 ```sh
@@ -303,9 +315,10 @@ cyclo --state-root "$HOME/.local/state/cyclo-lab" doctor
 `CYCLO_STATE_ROOT` is the environment equivalent. The canonical state-root path
 determines the DComp system name, Docker resource namespace, image names,
 gateway volume, teams, queues, and generated configuration. Consequently a
-different explicit `host.conf` belongs to a different gateway/login realm.
-Each realm binds itself to the selected local Docker Unix socket on its first
-operation that needs one and rejects later attempts to retarget it.
+different explicit `host.conf` belongs to another Cyclo runtime, with its own
+gateway logins. Each runtime binds itself to the selected local Docker Unix
+socket on its first operation that needs one and rejects later attempts to
+retarget it.
 
 ## 07 · Documentation
 

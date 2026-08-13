@@ -10,13 +10,13 @@ SYSTEM_HOST_CONFIG = Path("/etc/cyclo/host.conf")
 
 
 def local_state_root() -> Path:
-    """Return the explicit private-realm state root for the current user."""
+    """Return the current user's private Cyclo runtime state root."""
 
     base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
     return (base / "cyclo").resolve()
 
 
-def realm_id(state_root: Path) -> str:
+def runtime_id(state_root: Path) -> str:
     """Return the stable DComp namespace for one canonical Cyclo state root."""
 
     canonical = state_root.expanduser().resolve()
@@ -24,6 +24,6 @@ def realm_id(state_root: Path) -> str:
 
 
 def installation_id(state_root: Path) -> str:
-    """Compatibility alias for the pre-realm API name."""
+    """Compatibility alias for the previous installation terminology."""
 
-    return realm_id(state_root)
+    return runtime_id(state_root)

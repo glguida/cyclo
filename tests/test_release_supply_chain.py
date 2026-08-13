@@ -20,6 +20,7 @@ PI_ADAPTER = RUNTIME / "pi"
 PI_RUNTIME_VERSION = "0.84.0"
 SHIPPED_NODE_PACKAGES = (
     "protocol/component",
+    "protocol/gateway",
     "protocol/provider",
     "gateway",
     "passthrough",
@@ -148,6 +149,7 @@ def test_gateway_node_install_is_locked_to_the_runtime_pi_generation() -> None:
         == PI_RUNTIME_VERSION
     )
     assert "@cyclo/component" in package["dependencies"]
+    assert "@cyclo/gateway-protocol" in package["dependencies"]
     assert "@cyclo/provider" in package["dependencies"]
     assert lock["lockfileVersion"] == 3
     assert lock["packages"][""]["dependencies"] == package["dependencies"]
@@ -189,12 +191,22 @@ def test_local_protocol_dependencies_match_source_and_image_layouts() -> None:
         "@cyclo/provider": "file:../../protocol/provider",
     }
 
+    gateway = json.loads(
+        (GATEWAY / "package.json").read_text(encoding="utf-8")
+    )
+    assert gateway["dependencies"]["@cyclo/gateway-protocol"] == (
+        "file:../protocol/gateway"
+    )
+
     for name in ("gateway", "passthrough", "pooler", "openai", "team"):
         dockerfile = (COMPONENTS / name / "Dockerfile").read_text(encoding="utf-8")
         assert "protocol/component/package.json" in dockerfile
         assert "./protocol/component/" in dockerfile
         assert "protocol/provider/package.json" in dockerfile
         assert "./protocol/provider/" in dockerfile
+    gateway_dockerfile = (GATEWAY / "Dockerfile").read_text(encoding="utf-8")
+    assert "protocol/gateway/package.json" in gateway_dockerfile
+    assert "./protocol/gateway/" in gateway_dockerfile
 
 
 def test_workflow_actions_are_pinned_to_full_commits() -> None:
@@ -228,7 +240,8 @@ def test_ci_uses_and_tests_the_current_component_layout() -> None:
 
     assert "src/cyclo/_bundle" not in ci
     assert (
-        "for package in components/protocol/component components/protocol/provider "
+        "for package in components/protocol/component components/protocol/gateway "
+        "components/protocol/provider "
         "components/gateway components/passthrough components/pooler "
         "components/openai components/team/pi; do"
     ) in ci
@@ -267,6 +280,7 @@ def test_release_accepts_the_exact_built_wheel_and_rejects_generated_drift() -> 
     )
     generated = (
         "src/cyclo/components/protocol/component/gen",
+        "src/cyclo/components/protocol/gateway/gen",
         "src/cyclo/components/protocol/provider/gen",
     )
 
@@ -294,6 +308,10 @@ def test_release_accepts_the_exact_built_wheel_and_rejects_generated_drift() -> 
     assert 'if [ -z "$provided_wheel" ]; then' in acceptance
     assert 'wheel=$wheel_directory/$(basename -- "$provided_wheel")' in acceptance
     assert "generated team omits the standard image derivation" in acceptance
+    assert "gateway login openai" in acceptance
+    assert "--api-key-env CYCLO_RELEASE_GATEWAY_KEY" in acceptance
+    assert "gateway rename" in acceptance
+    assert "gateway logout" in acceptance
 
 
 def test_release_cleanup_resolves_the_dcomp_owned_gateway_volume() -> None:
@@ -358,7 +376,7 @@ def test_release_tooling_is_hash_locked_and_git_remote_free() -> None:
         ROOT / "tools" / "runtime-write-acceptance"
     ).read_text(encoding="utf-8")
     assert "CYCLO_RELEASE_REQUIRE_DCOMP=1" in release
-    assert "DComp machine API 1 is required" in release
+    assert "DComp >= 0.1.2 with machine API 1 is required" in release
     assert 'CYCLO_RELEASE_REQUIRE_DCOMP: "0"' in workflow
     assert "node --test tests/*.mjs" in release
     team_install = (

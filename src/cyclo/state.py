@@ -15,7 +15,7 @@ from typing import Iterable, Iterator
 
 from .docker_endpoint import local_docker_endpoint
 from .errors import CycloError
-from .installation import SYSTEM_STATE_ROOT, local_state_root, realm_id
+from .installation import SYSTEM_STATE_ROOT, local_state_root, runtime_id
 
 
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -29,7 +29,7 @@ def utc_now() -> str:
 
 
 def default_state_root() -> Path:
-    """Return the state root of the default shared host realm."""
+    """Return the state root of the default shared Cyclo runtime."""
 
     return SYSTEM_STATE_ROOT
 
@@ -199,9 +199,11 @@ class Instance:
 
 
 class StateStore:
-    """Durable Cyclo intent and AgentWS state for one host realm.
+    """Durable Cyclo intent and AgentWS state for one Cyclo runtime.
 
-    DComp owns all container, network, and volume lifecycle state separately.
+    DComp owns the deployed component system and its lifecycle state. Confined
+    one-shot administrative containers have no durable lifecycle state and are
+    owned separately by Cyclo's runtime-tool boundary.
     """
 
     def __init__(
@@ -222,7 +224,7 @@ class StateStore:
         self.shared = implicit_root if shared is None else shared
         if self.root == SYSTEM_STATE_ROOT.resolve() and not self.shared:
             raise CycloError(
-                "/var/lib/cyclo is the shared host realm; do not select it "
+                "/var/lib/cyclo is the default shared runtime; do not select it "
                 "with --local or --state-root"
             )
         self.instances_dir = self.root / "instances"
@@ -240,7 +242,7 @@ class StateStore:
 
     @property
     def system(self) -> str:
-        return realm_id(self.root)
+        return runtime_id(self.root)
 
     @property
     def host_config_scope(self) -> str:
@@ -258,7 +260,7 @@ class StateStore:
                     persisted = self._requested_host_config_scope
                 else:
                     raise CycloError(
-                        "Cyclo realm was initialized with another host "
+                        "Cyclo runtime was initialized with another host "
                         "configuration scope"
                     )
             self._selected_host_config_scope = (
@@ -287,7 +289,7 @@ class StateStore:
         if persisted is not None:
             if persisted != selected:
                 raise CycloError(
-                    "Cyclo realm is bound to another Docker daemon: "
+                    "Cyclo runtime is bound to another Docker daemon: "
                     f"{persisted}"
                 )
             return persisted
@@ -300,7 +302,7 @@ class StateStore:
         )
         if persisted != selected:
             raise CycloError(
-                "Cyclo realm was concurrently bound to another Docker daemon"
+                "Cyclo runtime was concurrently bound to another Docker daemon"
             )
         self._docker_endpoint = selected
         return selected
@@ -709,7 +711,7 @@ class StateStore:
                 )
             if persisted != selected:
                 raise CycloError(
-                    "Cyclo realm was initialized with another host "
+                    "Cyclo runtime was initialized with another host "
                     "configuration scope"
                 )
 

@@ -18,6 +18,9 @@ from .dcomp_system import (
     PublishedPort,
     System,
     Volume,
+    gateway_admin_endpoint,
+    gateway_discovery_endpoint,
+    gateway_usage_endpoint,
     provider_endpoint,
 )
 from .errors import CycloError
@@ -31,6 +34,7 @@ from .mounts import (
 from .project import ProjectDefinition, ProjectTeam
 from .project_state import decode_instance_project
 from .resources import components_root
+from .runtime_tools import RuntimeTools
 from .state import Instance, StateStore
 from .team import Team
 from .team.component import (
@@ -68,6 +72,7 @@ class CycloRuntime:
         *,
         dcomp: DCompClient | None = None,
         images: Images | None = None,
+        tools: RuntimeTools | None = None,
     ) -> None:
         self.store = store
         self.host_config = host_config
@@ -76,7 +81,11 @@ class CycloRuntime:
         self.generated_root = store.root / "system"
         self.materializer = Materializer(self.generated_root)
         self.dcomp = dcomp or DCompClient(store)
+        # Reject an old but API-number-compatible DComp before Cyclo creates
+        # state, builds images, or materializes a target system.
+        self.dcomp.require_compatible()
         self.images = images or Images(endpoint=store.bound_docker_endpoint)
+        self.tools = tools or RuntimeTools(endpoint=store.bound_docker_endpoint)
         self.team_images = TeamImageBuilder(self.images, store.system)
         self._gateway_image_cache: Image | None = None
         self._provider_image_cache: dict[str, Image] = {}
@@ -145,10 +154,7 @@ class CycloRuntime:
         )
         self.validate_instances(active)
         components: list[Component] = [
-            self._gateway_component(
-                host_images.gateway,
-                publish_provider=not self.host.providers,
-            )
+            self._gateway_component(host_images.gateway)
         ]
         links: list[Link] = []
 
@@ -323,7 +329,7 @@ class CycloRuntime:
         definition = self.materializer.materialize(
             System(
                 self.name,
-                (self._gateway_component(gateway, publish_provider=True),),
+                (self._gateway_component(gateway),),
                 (),
             )
         )
@@ -352,8 +358,11 @@ class CycloRuntime:
         return self.dcomp.status(self.name)
 
     def shutdown(self) -> DCompStatus:
-        """Remove every runtime resource for this realm and verify absence."""
+        """Remove and verify every component and network in this runtime."""
 
+        observed = self.status()
+        if observed.operation:
+            observed = self._resolve_shutdown_operation(observed)
         self.dcomp.down(self.name)
         observed = self.status()
         if (
@@ -367,6 +376,34 @@ class CycloRuntime:
                 f"recorded for {self.name}"
             )
         return observed
+
+    def _resolve_shutdown_operation(self, observed: DCompStatus) -> DCompStatus:
+        """Safely clear interrupted DComp work before requesting absence."""
+
+        failures: list[str] = []
+        actions = (
+            ("abort", self.dcomp.abort),
+            ("resume", self.dcomp.resume),
+            ("abort", self.dcomp.abort),
+        )
+        current = observed
+        for name, action in actions:
+            if not current.operation:
+                return current
+            try:
+                action(self.name)
+            except CycloError as exc:
+                failures.append(f"{name}: {exc}")
+            current = self.status()
+        if not current.operation:
+            return current
+        phase = f"/{current.phase}" if current.phase else ""
+        detail = "; ".join(failures)
+        raise CycloError(
+            "cannot resolve interrupted DComp operation before shutdown: "
+            f"{current.operation}{phase}"
+            + (f" ({detail})" if detail else "")
+        )
 
     def wait_status(self, timeout: float = 30.0) -> DCompStatus:
         """Wait only for Docker health checks to settle; do not repair or reroute."""
@@ -405,6 +442,22 @@ class CycloRuntime:
         ]
         if len(matches) != 1 or matches[0] <= 0:
             raise CycloError("outer provider has no usable loopback endpoint")
+        return matches[0]
+
+    def gateway_port(self, status: DCompStatus | None = None) -> int:
+        observed = status or self.status()
+        component = observed.component("gateway")
+        if component is None:
+            raise CycloError("gateway component is absent")
+        matches = [
+            port.host_port
+            for port in component.published_ports
+            if port.protocol == "tcp"
+            and port.container_port == DCOMP_COMPONENT_PORT
+            and port.host_ip == "127.0.0.1"
+        ]
+        if len(matches) != 1 or matches[0] <= 0:
+            raise CycloError("gateway has no usable loopback endpoint")
         return matches[0]
 
     def team_port(
@@ -461,20 +514,18 @@ class CycloRuntime:
     def _gateway_component(
         self,
         image: Image,
-        *,
-        publish_provider: bool,
     ) -> Component:
-        ports = (
-            (PublishedPort("127.0.0.1", 0, DCOMP_COMPONENT_PORT),)
-            if publish_provider
-            else ()
-        )
         return Component(
             "gateway",
             image.id,
-            outputs=(provider_endpoint(),),
+            outputs=(
+                provider_endpoint(),
+                gateway_discovery_endpoint(),
+                gateway_usage_endpoint(),
+                gateway_admin_endpoint(),
+            ),
             volumes=(Volume("credentials", GATEWAY_STORE),),
-            ports=ports,
+            ports=(PublishedPort("127.0.0.1", 0, DCOMP_COMPONENT_PORT),),
             egress=True,
         )
 
@@ -543,6 +594,7 @@ class CycloRuntime:
     def _bind_docker(self) -> None:
         endpoint = self.store.docker_endpoint
         self.images.endpoint = endpoint
+        self.tools.endpoint = endpoint
         self.dcomp.bind_docker(endpoint)
 
     def _trusted_host_roots(self) -> tuple[tuple[Path, str], ...]:

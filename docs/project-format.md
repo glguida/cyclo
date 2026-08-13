@@ -39,7 +39,7 @@ cyclo project init /path/to/project.cyclo --context /path/to/context.md --team /
 ## Container view
 
 Each `team` line creates one durable Cyclo instance and one team component in
-the realm-wide DComp system. The example produces
+the selected runtime's DComp system. The example produces
 `core-et-uart-jon-rtl` and `core-et-uart-rtl-auditor`.
 
 Each component has its own AgentWS queue, Pi state, team mount, Provider link,
@@ -221,10 +221,10 @@ the required image builds, updates instance records, and applies the new global
 system.
 Stopped instances are not refreshed.
 
-`cyclo shutdown` is realm-wide rather than instance intent: it removes all
-runtime containers and transient networks in the selected realm while
-preserving every instance record and persistent volume. A later
-`cyclo repair` restores components with running intent.
+`cyclo shutdown` is runtime-level rather than instance intent: it removes all
+containers and transient networks in the selected Cyclo runtime while
+preserving every instance record and persistent volume. A later `cyclo repair`
+restores components with running intent.
 
 `cyclo stop /path/to/project.cyclo` stops the instances selected by the current
 definition. If an instance's team line was removed, stop that persisted

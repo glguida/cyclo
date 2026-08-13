@@ -28,6 +28,7 @@ NODE_LOCK_PATHS = (
     Path("src/cyclo/components/openai/package-lock.json"),
     Path("src/cyclo/components/team/pi/package-lock.json"),
     Path("src/cyclo/components/protocol/provider/package-lock.json"),
+    Path("src/cyclo/components/protocol/gateway/package-lock.json"),
     Path("src/cyclo/components/team/package-lock.json"),
 )
 

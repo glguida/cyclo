@@ -21,7 +21,8 @@ from cyclo.team.image import require_non_root_team_host
 
 
 class NoDComp:
-    pass
+    def require_compatible(self):
+        return SimpleNamespace(version="0.1.2", api_version=1)
 
 
 class NoImages:
@@ -34,6 +35,9 @@ class AppliedDComp:
     def __init__(self, observed: DCompStatus) -> None:
         self.observed = observed
         self.calls: list[str] = []
+
+    def require_compatible(self):
+        return SimpleNamespace(version="0.1.2", api_version=1)
 
     def check(self, _path: Path) -> None:
         self.calls.append("check")
@@ -48,6 +52,12 @@ class AppliedDComp:
     def down(self, name: str) -> None:
         self.calls.append(f"down:{name}")
 
+    def resume(self, name: str) -> None:
+        self.calls.append(f"resume:{name}")
+
+    def abort(self, name: str) -> None:
+        self.calls.append(f"abort:{name}")
+
 
 def runtime(tmp_path: Path, host_text: str = "") -> CycloRuntime:
     config = tmp_path / "host.conf"
@@ -58,6 +68,26 @@ def runtime(tmp_path: Path, host_text: str = "") -> CycloRuntime:
         dcomp=NoDComp(),  # type: ignore[arg-type]
         images=NoImages(),  # type: ignore[arg-type]
     )
+
+
+def test_runtime_rejects_incompatible_dcomp_before_creating_state(
+    tmp_path: Path,
+) -> None:
+    class OldDComp:
+        def require_compatible(self):
+            raise CycloError("dcomp 0.1.0 is too old")
+
+    state = tmp_path / "state"
+
+    with pytest.raises(CycloError, match="0.1.0 is too old"):
+        CycloRuntime(
+            StateStore(state),
+            tmp_path / "host.conf",
+            dcomp=OldDComp(),  # type: ignore[arg-type]
+            images=NoImages(),  # type: ignore[arg-type]
+        )
+
+    assert not state.exists()
 
 
 def image(identifier: str):
@@ -212,7 +242,7 @@ def test_apply_delegates_pending_operation_recovery_to_dcomp_up(
     assert dcomp.calls == ["check", "up", "status"]
 
 
-def test_shutdown_delegates_realm_name_and_verifies_complete_absence(
+def test_shutdown_delegates_runtime_name_and_verifies_complete_absence(
     tmp_path: Path,
 ) -> None:
     absent = DCompStatus(
@@ -235,7 +265,7 @@ def test_shutdown_delegates_realm_name_and_verifies_complete_absence(
     )
 
     assert selected.shutdown() is absent
-    assert dcomp.calls == [f"down:{selected.name}", "status"]
+    assert dcomp.calls == ["status", f"down:{selected.name}", "status"]
 
 
 def test_shutdown_rejects_remaining_runtime_resources(tmp_path: Path) -> None:
@@ -250,6 +280,137 @@ def test_shutdown_rejects_remaining_runtime_resources(tmp_path: Path) -> None:
 
     with pytest.raises(CycloError, match="runtime resources remain"):
         selected.shutdown()
+
+
+class RecoveringDComp(AppliedDComp):
+    def __init__(
+        self,
+        statuses: list[DCompStatus],
+        *,
+        failures: dict[str, list[str]] | None = None,
+    ) -> None:
+        super().__init__(statuses[-1])
+        self.statuses = list(statuses)
+        self.failures = {
+            name: list(messages)
+            for name, messages in (failures or {}).items()
+        }
+
+    def status(self, _name: str) -> DCompStatus:
+        self.calls.append("status")
+        if len(self.statuses) > 1:
+            return self.statuses.pop(0)
+        return self.statuses[0]
+
+    def _action(self, action: str, name: str) -> None:
+        self.calls.append(f"{action}:{name}")
+        failures = self.failures.get(action, [])
+        if failures:
+            raise CycloError(failures.pop(0))
+
+    def abort(self, name: str) -> None:
+        self._action("abort", name)
+
+    def resume(self, name: str) -> None:
+        self._action("resume", name)
+
+
+def absent_status() -> DCompStatus:
+    return DCompStatus(
+        api_version=1,
+        name="cyclo-test",
+        desired=False,
+        operational=False,
+        digest="",
+        operation="",
+        phase="",
+        networks=(),
+        components=(),
+    )
+
+
+def test_shutdown_aborts_interrupted_operation_before_down(tmp_path: Path) -> None:
+    interrupted = status(
+        component_status("gateway", status="created", health="none"),
+        operation="apply",
+        phase="start",
+    )
+    restored = status(component_status("gateway"))
+    dcomp = RecoveringDComp([interrupted, restored, absent_status()])
+    selected = CycloRuntime(
+        StateStore(tmp_path / "state"),
+        tmp_path / "host.conf",
+        dcomp=dcomp,  # type: ignore[arg-type]
+        images=NoImages(),  # type: ignore[arg-type]
+    )
+
+    assert selected.shutdown() == absent_status()
+    assert dcomp.calls == [
+        "status",
+        f"abort:{selected.name}",
+        "status",
+        f"down:{selected.name}",
+        "status",
+    ]
+
+
+def test_shutdown_resumes_unresolved_create_then_downs(tmp_path: Path) -> None:
+    interrupted = status(
+        component_status("gateway", status="created", health="none"),
+        operation="apply",
+        phase="create",
+    )
+    settled = status(component_status("gateway"))
+    dcomp = RecoveringDComp(
+        [interrupted, interrupted, settled, absent_status()],
+        failures={"abort": ["unresolved creates remain"]},
+    )
+    selected = CycloRuntime(
+        StateStore(tmp_path / "state"),
+        tmp_path / "host.conf",
+        dcomp=dcomp,  # type: ignore[arg-type]
+        images=NoImages(),  # type: ignore[arg-type]
+    )
+
+    selected.shutdown()
+
+    assert dcomp.calls == [
+        "status",
+        f"abort:{selected.name}",
+        "status",
+        f"resume:{selected.name}",
+        "status",
+        f"down:{selected.name}",
+        "status",
+    ]
+
+
+def test_shutdown_fails_without_down_when_operation_cannot_be_resolved(
+    tmp_path: Path,
+) -> None:
+    interrupted = status(
+        component_status("gateway", status="created", health="none"),
+        operation="apply",
+        phase="create",
+    )
+    dcomp = RecoveringDComp(
+        [interrupted, interrupted, interrupted, interrupted],
+        failures={
+            "abort": ["unresolved creates remain", "cleanup failed"],
+            "resume": ["Docker unavailable"],
+        },
+    )
+    selected = CycloRuntime(
+        StateStore(tmp_path / "state"),
+        tmp_path / "host.conf",
+        dcomp=dcomp,  # type: ignore[arg-type]
+        images=NoImages(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(CycloError, match="cannot resolve interrupted"):
+        selected.shutdown()
+
+    assert not any(call.startswith("down:") for call in dcomp.calls)
 
 
 def test_provider_graph_and_openai_edge_compile_direct_interface_links(

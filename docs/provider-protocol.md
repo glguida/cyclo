@@ -50,7 +50,7 @@ installed pooler source and uses the installed components directory as its
 fixed Docker build context. A `context=PATH` override on that bundled source is
 rejected.
 
-## Host realm configuration
+## Host runtime configuration
 
 Install component instances in `host.conf`:
 
@@ -132,11 +132,11 @@ Each direct link gets a separate network containing only its consumer and
 producer. Output fan-out attaches the producer to one network per consumer.
 Components receive no addresses for undeclared inputs.
 
-The gateway has external egress for native provider calls. The outer Provider
-is published on a dynamic `127.0.0.1` port so the Cyclo host can call
-`ListModels` and read the model catalogue. Usage is read separately through a
-confined gateway administration container. Intermediate providers are not
-published on the host.
+The gateway has external egress for native provider calls and a dynamic
+`127.0.0.1` publication for its host-side Discovery, Usage, and Admin
+interfaces. The outer Provider is separately published on a dynamic
+`127.0.0.1` port so the Cyclo host can call `ListModels`. Intermediate providers
+are not published on the host.
 
 ## Provider service
 
@@ -247,11 +247,11 @@ visible and makes the system non-operational.
 - Team and provider components receive no Docker socket or DComp/Cyclo state.
 - Link networks are private to their two endpoints.
 - Host-side Provider calls are restricted to the DComp-reported loopback port.
-- Provider source and Dockerfiles are trusted realm inputs.
+- Provider source and Dockerfiles are trusted inputs to the Cyclo runtime.
 
 This protocol does not provide per-team quotas, semantic filtering, or
 confidentiality from a provider in the selected path. Those policies belong in
-explicit Provider components or separate realms.
+explicit Provider components or separate runtimes.
 
 ## Implementing a provider
 

@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable, Writable } from "node:stream";
 import test from "node:test";
 
 import { Code, ConnectError, createClient } from "@connectrpc/connect";
+import { createProvider, envApiKeyAuth } from "@earendil-works/pi-ai";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { HealthStatus } from "@cyclo/component/contract";
+import { AuthenticationMethod } from "@cyclo/gateway-protocol/contract";
 import { closeComponentServer, listenComponentServer } from "@cyclo/component/server";
 import { createDockerTransport } from "@cyclo/component/transport";
 import { Modality, Provider } from "@cyclo/provider/contract";
@@ -23,6 +27,177 @@ import { login } from "../src/login.mjs";
 import { createPiAdapter } from "../src/pi-adapter.mjs";
 import { createGatewayServer } from "../src/server.mjs";
 import { createGatewayServices } from "../src/services.mjs";
+
+test("admin mutations serialize without blocking inference or discovery", async () => {
+  const model = publicModel("work/gpt-test");
+  const inferenceStarted = deferred();
+  const finishInference = deferred();
+  const adminStarted = deferred();
+  const finishLogout = deferred();
+  const calls = [];
+  const catalogue = {
+    models: [model],
+    routes: Object.assign(Object.create(null), {
+      [model.id]: { publicModel: model, rawModel: {} },
+    }),
+  };
+  const providers = [{
+    id: "openai",
+    name: "OpenAI",
+    auth: { apiKey: { login() {}, resolve() {} } },
+    getModels: () => [{ api: "openai-responses" }],
+    stream() {},
+    streamSimple() {},
+  }];
+  const services = await createGatewayServices({
+    catalogue,
+    loadCatalogue: () => catalogue,
+    providers,
+    backend: {
+      async *infer() {
+        inferenceStarted.resolve();
+        await finishInference.promise;
+        yield { payload: "done" };
+      },
+    },
+    audit: { async record() {} },
+    async logout(arguments_) {
+      calls.push(["logout", ...arguments_]);
+      adminStarted.resolve();
+      await finishLogout.promise;
+      return { account: arguments_[0] };
+    },
+    async rename(arguments_) {
+      calls.push(["rename", ...arguments_]);
+      return { account: arguments_[0], newAccount: arguments_[1] };
+    },
+  });
+
+  const inference = collect(services.provider.infer(
+    { model: model.id, payload: "opaque" },
+    { signal: new AbortController().signal },
+  ));
+  await inferenceStarted.promise;
+
+  const administration = services.admin.logout({ account: "work" });
+  await adminStarted.promise;
+  assert.deepEqual(calls, [["logout", "work"]]);
+  assert.deepEqual((await services.discovery.listProviders({})).providers, [{
+    id: "openai",
+    description: "OpenAI",
+    oauth: false,
+    apiKey: true,
+  }]);
+
+  const rename = services.admin.rename({ account: "work", newAccount: "personal" });
+  await Promise.resolve();
+  assert.deepEqual(calls, [["logout", "work"]]);
+
+  finishLogout.resolve();
+  assert.deepEqual(await administration, { account: "work" });
+  assert.deepEqual(await rename, { account: "work", newAccount: "personal" });
+  assert.deepEqual(calls, [
+    ["logout", "work"],
+    ["rename", "work", "personal"],
+  ]);
+
+  finishInference.resolve();
+  await inference;
+});
+
+test("admin login uses attached component I/O while logout and rename are simple calls", async () => {
+  const calls = [];
+  const catalogue = { models: [], routes: Object.create(null) };
+  const input = { name: "component-stdin" };
+  const output = { name: "component-stdout" };
+  const services = await createGatewayServices({
+    catalogue,
+    loadCatalogue: () => catalogue,
+    backend: {},
+    audit: { check() {} },
+    input,
+    output,
+    async login(arguments_, options) {
+      calls.push(["login", arguments_, options.input, options.output, options.interactive]);
+      return { account: "work", credentialType: "api_key" };
+    },
+    async logout(arguments_, options) {
+      calls.push(["logout", arguments_, options.output]);
+      return { account: arguments_[0] };
+    },
+    async rename(arguments_, options) {
+      calls.push(["rename", arguments_, options.output]);
+      return { account: arguments_[0], newAccount: arguments_[1] };
+    },
+  });
+
+  assert.deepEqual(await services.admin.login({
+    provider: "openai",
+    account: "work",
+    authentication: AuthenticationMethod.API_KEY,
+    interactive: true,
+  }), {
+    account: "work",
+    authentication: AuthenticationMethod.API_KEY,
+  });
+  assert.deepEqual(await services.admin.logout({ account: "work" }), {
+    account: "work",
+  });
+  assert.deepEqual(await services.admin.rename({
+    account: "work",
+    newAccount: "personal",
+  }), {
+    account: "work",
+    newAccount: "personal",
+  });
+  assert.deepEqual(calls, [
+    ["login", ["openai", "--as", "work", "--api-key-stdin"], input, output, true],
+    ["logout", ["work"], null],
+    ["rename", ["work", "personal"], null],
+  ]);
+  await assert.rejects(
+    services.admin.login({ provider: "openai", authentication: 99 }),
+    (error) => error instanceof ConnectError && error.code === Code.InvalidArgument,
+  );
+});
+
+test("real admin API-key login consumes one attached stdin line", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "cyclo-gateway-admin-login-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const authPath = join(directory, "auth.json");
+  const catalogue = { models: [], routes: Object.create(null) };
+  const input = Readable.from(["attached-test-key\n"]);
+  let display = "";
+  const output = new Writable({
+    write(chunk, _encoding, callback) {
+      display += chunk.toString();
+      callback();
+    },
+  });
+  const services = await createGatewayServices({
+    env: { CYCLO_GATEWAY_AUTH_JSON: authPath },
+    catalogue,
+    loadCatalogue: () => catalogue,
+    backend: {},
+    audit: { check() {} },
+    input,
+    output,
+    login,
+  });
+
+  assert.deepEqual(await services.admin.login({
+    provider: "openai",
+    account: "work",
+    authentication: AuthenticationMethod.API_KEY,
+    interactive: false,
+  }), {
+    account: "work",
+    authentication: AuthenticationMethod.API_KEY,
+  });
+  const store = JSON.parse(await readFile(authPath, "utf8"));
+  assert.equal(store.work.key, "attached-test-key");
+  assert.equal(display.includes("attached-test-key"), false);
+});
 
 test("routes only on model and passes the opaque payload to the endpoint", async () => {
   const directory = await mkdtemp(join(tmpdir(), "cyclo-gateway-services-"));
@@ -41,17 +216,13 @@ test("routes only on model and passes the opaque payload to the endpoint", async
     " { \"type\": \"future_pi_event\", \"unknown\": true } ",
     "{\"type\":\"done\",\"message\":{}}",
   ];
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     catalogue: {
       models: [model],
       routes: Object.freeze(Object.assign(Object.create(null), { [model.id]: route })),
     },
-    credentials: { async resolve(selected) {
-      calls.push(["credential", selected.publicModel.id]);
-      return { apiKey: "private-key" };
-    } },
-    backend: { infer(selected, payload, credential, signal) {
-      calls.push(["infer", selected.publicModel.id, payload, credential.apiKey, signal.aborted]);
+    backend: { infer(selected, payload, signal) {
+      calls.push(["infer", selected.publicModel.id, payload, signal.aborted]);
       return backendStream(responsePayloads);
     } },
     audit: { async record(value) { audit.push(value); } },
@@ -73,8 +244,7 @@ test("routes only on model and passes the opaque payload to the endpoint", async
 
     assert.deepEqual(payloads, responsePayloads);
     assert.deepEqual(calls, [
-      ["credential", model.id],
-      ["infer", model.id, requestPayload, "private-key", false],
+      ["infer", model.id, requestPayload, false],
     ]);
     assert.equal(audit.at(-1).outcome, "ok");
     assert.equal(audit.at(-1).input_tokens, 7);
@@ -88,14 +258,13 @@ test("commits usage before releasing the final opaque response", async () => {
   const model = publicModel("work/gpt-test");
   const auditStarted = deferred();
   const releaseAudit = deferred();
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     catalogue: {
       models: [model],
       routes: Object.assign(Object.create(null), {
         [model.id]: { publicModel: model, rawModel: {} },
       }),
     },
-    credentials: { async resolve() { return { apiKey: "key" }; } },
     backend: {
       async *infer() {
         yield { payload: "streaming" };
@@ -145,14 +314,13 @@ test("preserves typed pre-stream exhaustion through audit and ConnectRPC", async
   const retryAt = new Date("2031-02-03T04:05:06.789Z");
   const model = publicModel("work/gpt-test");
   const audit = [];
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     catalogue: {
       models: [model],
       routes: Object.assign(Object.create(null), {
         [model.id]: { publicModel: model, rawModel: {} },
       }),
     },
-    credentials: { async resolve() { return { apiKey: "key" }; } },
     backend: {
       async *infer() {
         throw createResourceExhaustedError(retryAt);
@@ -181,7 +349,6 @@ test("preserves typed pre-stream exhaustion through audit and ConnectRPC", async
 test("never returns a gateway credential reflected by a native upstream", async () => {
   const directory = await mkdtemp(join(tmpdir(), "cyclo-gateway-secret-boundary-"));
   const authPath = join(directory, "auth.json");
-  const modelsPath = join(directory, "models.json");
   const usagePath = join(directory, "usage.jsonl");
   const secret = "test-private-secret-9e0a";
   let receivedAuthorization;
@@ -202,27 +369,31 @@ test("never returns a gateway credential reflected by a native upstream", async 
   await writeFile(authPath, JSON.stringify({
     work: { type: "api_key", provider: "echo", key: secret },
   }), { mode: 0o600 });
-  await writeFile(modelsPath, JSON.stringify({
-    providers: {
-      echo: {
-        api: "openai-responses",
-        baseUrl: `http://127.0.0.1:${port}/v1`,
-        models: [{
-          id: "gpt-test",
-          input: ["text"],
-          contextWindow: 4096,
-          maxTokens: 1024,
-        }],
-      },
-    },
-  }), { mode: 0o600 });
+  const native = createProvider({
+    id: "echo",
+    name: "echo",
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    auth: { apiKey: envApiKeyAuth("Echo key", []) },
+    models: [{
+      id: "gpt-test",
+      provider: "echo",
+      api: "openai-responses",
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      input: ["text"],
+      contextWindow: 4096,
+      maxTokens: 1024,
+      reasoning: false,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }],
+    api: openAIResponsesApi(),
+  });
 
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     env: {
       CYCLO_GATEWAY_AUTH_JSON: authPath,
-      CYCLO_GATEWAY_MODELS_JSON: modelsPath,
       CYCLO_GATEWAY_USAGE_JSONL: usagePath,
     },
+    getProvider: (id) => id === native.id ? native : undefined,
   });
   const server = await createGatewayServer({ services });
 
@@ -274,30 +445,14 @@ test("never reconstructs a gateway credential split across native events", async
     { type: "text_delta", delta: "9e0a" },
     { type: "done", message: {} },
   ];
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     catalogue: {
       models: [model],
       routes: Object.assign(Object.create(null), {
-        [model.id]: {
-          publicModel: model,
-          rawModel: {
-            id: "gpt-test",
-            provider: "openai",
-            api: "openai-responses",
-          },
-        },
+        [model.id]: nativeAdapterRoute(model, () => backendEvents(events), secret),
       }),
     },
-    credentials: {
-      async resolve() {
-        return { apiKey: secret, secretValues: [secret] };
-      },
-    },
-    backend: createPiAdapter({
-      streamers: {
-        "openai-responses": () => backendEvents(events),
-      },
-    }),
+    backend: createPiAdapter(),
     audit: { async record() {} },
   });
 
@@ -328,70 +483,56 @@ test("one public ID survives login, catalogue, inference, audit, and usage", asy
   const directory = await mkdtemp(join(tmpdir(), "cyclo-gateway-route-contract-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const authPath = join(directory, "auth.json");
-  const modelsPath = join(directory, "models.json");
   const usagePath = join(directory, "usage.jsonl");
   const account = "a".repeat(64);
   const localModel = "😀".repeat(512);
   const publicId = `${account}/${localModel}`;
-  const apiProvider = {
-    api: "openai-responses",
-    stream() {},
-    streamSimple() {},
-  };
-  const providers = [{
-    id: "openai",
-    auth: { apiKey: {} },
-    getModels() { return []; },
-    streamSimple() {},
-  }];
+  const native = createProvider({
+    id: "custom",
+    name: "custom",
+    baseUrl: "https://example.invalid/v1",
+    auth: { apiKey: envApiKeyAuth("Test key", []) },
+    models: [{
+      id: localModel,
+      provider: "custom",
+      api: "openai-responses",
+      baseUrl: "https://example.invalid/v1",
+      input: ["text"],
+      contextWindow: 4096,
+      maxTokens: 1024,
+      reasoning: false,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }],
+    api: { stream() {}, streamSimple() {} },
+  });
   await writeFile(authPath, "{}\n", { mode: 0o600 });
-  await writeFile(modelsPath, JSON.stringify({
-    providers: {
-      custom: {
-        api: "openai-responses",
-        baseUrl: "https://example.invalid/v1",
-        models: [{
-          id: localModel,
-          input: ["text"],
-          contextWindow: 4096,
-          maxTokens: 1024,
-        }],
-      },
-    },
-  }), { mode: 0o600 });
 
   await login(
     ["custom", "--as", account, "--api-key-env", "TEST_KEY"],
     {
       env: {
         CYCLO_GATEWAY_AUTH_JSON: authPath,
-        CYCLO_GATEWAY_MODELS_JSON: modelsPath,
         TEST_KEY: "test-only-key",
       },
       output: { write() {} },
-      providers,
-      getApiProvider: () => apiProvider,
+      getProvider: () => native,
     },
   );
-  const catalogue = buildCatalogue({
+  const catalogue = await buildCatalogue({
     authPath,
-    modelsPath,
-    providers,
-    getApiProvider: () => apiProvider,
+    getProvider: () => native,
   });
   assert.deepEqual(catalogue.models.map(({ id }) => id), [publicId]);
 
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     env: {
       CYCLO_GATEWAY_AUTH_JSON: authPath,
-      CYCLO_GATEWAY_MODELS_JSON: modelsPath,
       CYCLO_GATEWAY_USAGE_JSONL: usagePath,
     },
     catalogue,
     backend: {
-      async *infer(_route, payload, credential) {
+      async *infer(_route, payload) {
         assert.equal(payload, "opaque");
-        assert.equal(credential.apiKey, "test-only-key");
         yield {
           payload: "response",
           usage: { inputTokens: 2, outputTokens: 3 },
@@ -414,14 +555,13 @@ test("one public ID survives login, catalogue, inference, audit, and usage", asy
 test("records client abandonment without requiring inference semantics", async () => {
   const model = publicModel("work/gpt-test");
   const audit = [];
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     catalogue: {
       models: [model],
       routes: Object.assign(Object.create(null), {
         [model.id]: { publicModel: model, rawModel: {} },
       }),
     },
-    credentials: { async resolve() { return { apiKey: "key" }; } },
     backend: { infer() { return endlessBackend(); } },
     audit: { async record(value) { audit.push(value); } },
   });
@@ -434,9 +574,9 @@ test("records client abandonment without requiring inference semantics", async (
   assert.equal(audit.at(-1).outcome, "client_abandoned");
 });
 
-test("startup logs models excluded from the usable catalogue", () => {
+test("startup logs models excluded from the usable catalogue", async () => {
   const warnings = [];
-  const services = createGatewayServices({
+  const services = await createGatewayServices({
     catalogue: {
       models: [],
       routes: Object.freeze(Object.create(null)),
@@ -446,7 +586,6 @@ test("startup logs models excluded from the usable catalogue", () => {
         message: "private diagnostic",
       }],
     },
-    credentials: { check() {} },
     backend: {},
     audit: { check() {} },
     warn(message) { warnings.push(message); },
@@ -455,15 +594,15 @@ test("startup logs models excluded from the usable catalogue", () => {
   assert.deepEqual(warnings, [
     "Cyclo gateway excluded unusable catalogue entry work/broken: private diagnostic",
   ]);
-  assert.deepEqual(services.component.health({}), {
+  assert.deepEqual(await services.component.health({}), {
     status: HealthStatus.READY,
     message: "ready",
   });
 });
 
-test("startup catalogue diagnostics cannot inject multiline log entries", () => {
+test("startup catalogue diagnostics cannot inject multiline log entries", async () => {
   const warnings = [];
-  createGatewayServices({
+  await createGatewayServices({
     catalogue: {
       models: [],
       routes: Object.freeze(Object.create(null)),
@@ -473,7 +612,6 @@ test("startup catalogue diagnostics cannot inject multiline log entries", () => 
         message: "invalid\ncatalogue\u0007entry",
       }],
     },
-    credentials: { check() {} },
     backend: {},
     audit: { check() {} },
     warn(message) { warnings.push(message); },
@@ -484,23 +622,20 @@ test("startup catalogue diagnostics cannot inject multiline log entries", () => 
   ]);
 });
 
-test("default construction publishes compatible Pi models", async () => {
+test("default construction publishes Pi models and health uses the loaded snapshot", async () => {
   const directory = await mkdtemp(join(tmpdir(), "cyclo-gateway-default-"));
   const authPath = join(directory, "auth.json");
-  const modelsPath = join(directory, "models.json");
   try {
     await writeFile(authPath, JSON.stringify({
       openai: { type: "api_key", provider: "openai", key: "test-only-key" },
     }), { mode: 0o600 });
-    await writeFile(modelsPath, "{}\n", { mode: 0o600 });
-    const services = createGatewayServices({
+    const services = await createGatewayServices({
       env: {
         CYCLO_GATEWAY_AUTH_JSON: authPath,
-        CYCLO_GATEWAY_MODELS_JSON: modelsPath,
         CYCLO_GATEWAY_USAGE_JSONL: join(directory, "usage.jsonl"),
       },
     });
-    const models = services.provider.listModels().models;
+    const models = (await services.provider.listModels()).models;
     assert.ok(models.length > 0);
     assert.ok(models.every(({ id }) => id.startsWith("openai/")));
     assert.ok(models.every(({ inferenceFormat }) => inferenceFormat === PI_INFERENCE_FORMAT));
@@ -509,10 +644,13 @@ test("default construction publishes compatible Pi models", async () => {
       openai: { type: "api_key", provider: "openai", key: "test-only-key" },
       work: { type: "api_key", provider: "openai", key: "second-test-only-key" },
     }), { mode: 0o600 });
-    assert.equal(services.component.health({}).status, HealthStatus.NOT_READY);
+    assert.equal((await services.component.health({})).status, HealthStatus.READY);
+    assert.ok((await services.provider.listModels()).models.every(
+      ({ id }) => id.startsWith("openai/"),
+    ));
 
     await writeFile(authPath, "not json\n", { mode: 0o600 });
-    assert.equal(services.component.health({}).status, HealthStatus.NOT_READY);
+    assert.equal((await services.component.health({})).status, HealthStatus.READY);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -551,6 +689,26 @@ async function* endlessBackend() {
 
 async function* backendEvents(events) {
   for (const event of events) yield event;
+}
+
+function nativeAdapterRoute(publicModel_, streamer, secret) {
+  const provider = "openai";
+  const rawModel = {
+    id: "gpt-test",
+    provider,
+    api: "openai-responses",
+  };
+  return {
+    publicModel: publicModel_,
+    provider,
+    rawModel,
+    credentialStore: {
+      async read() { return { type: "api_key", key: secret }; },
+    },
+    models: {
+      streamSimple: streamer,
+    },
+  };
 }
 
 async function collect(values) {

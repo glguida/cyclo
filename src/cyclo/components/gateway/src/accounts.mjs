@@ -1,4 +1,7 @@
+import { dirname, join } from "node:path";
+
 import { routeName } from "./route-name.mjs";
+import { copyAccountModels, deleteAccountModels } from "./models-store.mjs";
 import { readJson, withFileLock, writeJsonAtomic } from "./store.mjs";
 
 const DEFAULT_AUTH_PATH = "/var/lib/cyclo-gateway/auth.json";
@@ -7,14 +10,16 @@ export async function logout(argv, options = {}) {
   if (argv.length !== 1) throw new Error("usage: logout ACCOUNT");
   const account = routeName(argv[0], "account name");
   const env = options.env ?? process.env;
-  const output = options.output ?? process.stdout;
+  const output = options.output === undefined ? process.stdout : options.output;
   await updateCredentialStore(authPath(env), (candidate) => {
     if (!Object.hasOwn(candidate, account)) {
       throw new Error(`account ${account} is not stored`);
     }
     delete candidate[account];
   });
-  output.write(`removed stored credential for ${account}\n`);
+  await bestEffortDeleteAccountModels(modelsCachePath(env), account);
+  output?.write(`removed stored credential for ${account}\n`);
+  return { account };
 }
 
 export async function rename(argv, options = {}) {
@@ -23,8 +28,8 @@ export async function rename(argv, options = {}) {
   const target = routeName(argv[1], "target account name");
   if (source === target) throw new Error("source and target account names must differ");
   const env = options.env ?? process.env;
-  const output = options.output ?? process.stdout;
-  await updateCredentialStore(authPath(env), (candidate) => {
+  const output = options.output === undefined ? process.stdout : options.output;
+  await updateCredentialStore(authPath(env), async (candidate) => {
     if (!Object.hasOwn(candidate, source)) {
       throw new Error(`account ${source} is not stored`);
     }
@@ -39,14 +44,35 @@ export async function rename(argv, options = {}) {
     // Legacy records inferred the provider from the account key. Preserve that
     // identity before changing the key.
     if (moved.provider == null) moved.provider = source;
+    try {
+      await copyAccountModels({ path: modelsCachePath(env), source, target });
+    } catch {
+      // Model discovery state is disposable; it cannot block credential rename.
+    }
     candidate[target] = moved;
     delete candidate[source];
   });
-  output.write(`renamed stored credential ${source} to ${target}\n`);
+  await bestEffortDeleteAccountModels(modelsCachePath(env), source);
+  output?.write(`renamed stored credential ${source} to ${target}\n`);
+  return { account: source, newAccount: target };
 }
 
 function authPath(env) {
   return env.CYCLO_GATEWAY_AUTH_JSON ?? DEFAULT_AUTH_PATH;
+}
+
+function modelsCachePath(env) {
+  return env.CYCLO_GATEWAY_MODELS_CACHE_JSON
+    ?? join(dirname(authPath(env)), "models-cache.json");
+}
+
+async function bestEffortDeleteAccountModels(path, account) {
+  try {
+    await deleteAccountModels({ path, account });
+  } catch {
+    // The cache contains no authentication material and is never authoritative.
+    // A stale entry is ignored when its auth account is absent.
+  }
 }
 
 async function updateCredentialStore(path, update) {
@@ -56,7 +82,7 @@ async function updateCredentialStore(path, update) {
       throw new Error("credential store must be a JSON object");
     }
     const candidate = structuredClone(store);
-    update(candidate);
+    await update(candidate);
     writeJsonAtomic(path, candidate);
   });
 }

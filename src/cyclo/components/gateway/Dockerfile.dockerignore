@@ -3,6 +3,9 @@
 !protocol/component/package-lock.json
 !protocol/component/src/**
 !protocol/component/gen/**
+!protocol/gateway/package.json
+!protocol/gateway/package-lock.json
+!protocol/gateway/gen/**
 !protocol/provider/package.json
 !protocol/provider/package-lock.json
 !protocol/provider/src/**

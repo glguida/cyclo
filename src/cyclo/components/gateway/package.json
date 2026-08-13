@@ -13,6 +13,7 @@
   "dependencies": {
     "@connectrpc/connect": "2.1.2",
     "@cyclo/component": "file:../protocol/component",
+    "@cyclo/gateway-protocol": "file:../protocol/gateway",
     "@cyclo/provider": "file:../protocol/provider",
     "@earendil-works/pi-ai": "0.84.0"
   },

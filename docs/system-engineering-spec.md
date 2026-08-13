@@ -63,16 +63,16 @@ installed as a service registry, proxy, sidecar, or data-plane daemon.
 After a successful apply, component traffic MUST travel directly between
 component containers. Cyclo and DComp MUST NOT be in the inference data path.
 
-### 2.3 One realm-wide composition
+### 2.3 One DComp composition per Cyclo runtime
 
-One canonical Cyclo state root MUST correspond to exactly one realm-wide
-DComp system. Its logical name is:
+One canonical Cyclo state root MUST correspond to exactly one DComp system. Its
+logical name is:
 
 ```text
-cyclo-<realm-id>
+cyclo-<runtime-id>
 ```
 
-where `realm-id` is a stable digest of the canonical state-root path.
+where `runtime-id` is a stable digest of the canonical state-root path.
 
 The complete desired system MUST contain:
 
@@ -91,7 +91,7 @@ each Provider or team through an independent lifecycle implementation.
 Cyclo assumes these are trusted together:
 
 - the host OS and account running Cyclo;
-- every host account granted access to the default realm's state root;
+- every host account granted access to the default runtime's state root;
 - the Cyclo package and state root;
 - the DComp executable and its state;
 - the selected local Docker daemon;
@@ -108,14 +108,14 @@ they are the gateway itself.
 
 ### 3.2 Out-of-scope authority
 
-Cyclo does not defend against a compromised host account with realm access,
-root user, Docker administrator, DComp binary, or operator-approved Dockerfile.
-Stronger administrative isolation requires a separate OS or VM.
+Cyclo does not defend against a compromised host account with access to runtime
+state, root user, Docker administrator, DComp binary, or operator-approved
+Dockerfile. Stronger administrative isolation requires a separate OS or VM.
 
 Separate Cyclo state roots prevent accidental resource collision and adoption.
 They are not a kernel or Docker-administrator security boundary.
 
-## 4. Realm selection
+## 4. Cyclo runtime selection
 
 ### 4.1 State root
 
@@ -139,28 +139,28 @@ An explicitly selected state root MUST be made canonical before use.
 
 ### 4.2 Host configuration scope
 
-The default shared realm MUST read:
+The default shared runtime MUST read:
 
 ```text
 /etc/cyclo/host.conf
 ```
 
-The `--local` realm and an explicit state root MUST read:
+The `--local` runtime and an explicit state root MUST read:
 
 ```text
 STATE_ROOT/host.conf
 ```
 
 The host configuration, gateway credential store, team inventory, and DComp
-state MUST therefore always be selected by the same canonical realm root.
+state MUST therefore always be selected by the same canonical state root.
 
-Cyclo MUST record whether a realm uses system or local host configuration. A
+Cyclo MUST record whether a runtime uses system or local host configuration. A
 later invocation requesting the other scope for the same state root MUST fail,
 except that `--local` MAY atomically migrate the conventional XDG root from a
 legacy `system` binding to `local`. That migration MUST NOT copy or continue to
 read `/etc/cyclo/host.conf`.
 
-The default realm MUST use `/etc/cyclo/host.conf` and `/var/lib/cyclo` without
+The default runtime MUST use `/etc/cyclo/host.conf` and `/var/lib/cyclo` without
 imposing an ownership, group, numeric-mode, or ACL policy. Cyclo MUST attempt
 the required filesystem operations and proceed when they succeed. An actual
 filesystem denial MUST be reported as an error. Cyclo MUST NOT reject a usable
@@ -173,7 +173,7 @@ A missing host configuration is equivalent to an empty file.
 On the first operation requiring a Docker endpoint, Cyclo MUST resolve Docker's
 selected context to a canonical local Unix socket and persist that endpoint.
 
-All later Docker and DComp mutations for the realm MUST use the persisted
+All later Docker and DComp mutations for the runtime MUST use the persisted
 endpoint. If the currently selected endpoint differs, Cyclo MUST fail.
 
 Cyclo MUST reject remote Docker schemes. It MUST NOT mount the Docker socket
@@ -195,8 +195,10 @@ Before stateful use, Cyclo MUST execute:
 dcomp version --json
 ```
 
-and require machine `api_version` 1. Cyclo MUST NOT parse human-readable DComp
-output.
+and require semantic version 0.1.2 or newer and machine `api_version` 1. A
+prerelease of 0.1.2 does not satisfy the minimum. This check MUST complete
+before Cyclo creates runtime state, builds images, or publishes a generated
+system. Cyclo MUST NOT parse human-readable DComp output.
 
 All stateful calls MUST include:
 
@@ -216,7 +218,7 @@ logical identifiers to match the request, and treat the returned nonempty
 `name` as opaque. A nonzero exit or malformed response MUST fail the operation.
 Cyclo MUST NOT reproduce DComp's physical resource-naming rules.
 
-When the realm is bound to Docker, Cyclo MUST pass that endpoint through
+When the runtime is bound to Docker, Cyclo MUST pass that endpoint through
 `DOCKER_HOST` and remove `DOCKER_CONTEXT` from the DComp environment.
 
 ## 5. Configuration formats
@@ -366,13 +368,13 @@ contexts.
 
 ### 6.2 Stable tags and native Docker builds
 
-Cyclo MUST use stable, realm-scoped tags for built images:
+Cyclo MUST use stable tags keyed by runtime ID for built images:
 
 ```text
-cyclo-INSTALLATION-gateway:VERSION
-cyclo-INSTALLATION-provider-NAME:VERSION
-cyclo-INSTALLATION-team:VERSION
-cyclo-INSTALLATION-team-NAME-PATH_IDENTITY:VERSION
+cyclo-RUNTIME_ID-gateway:VERSION
+cyclo-RUNTIME_ID-provider-NAME:VERSION
+cyclo-RUNTIME_ID-team:VERSION
+cyclo-RUNTIME_ID-team-NAME-PATH_IDENTITY:VERSION
 ```
 
 Whenever an operation needs an image built from source, Cyclo MUST invoke
@@ -393,7 +395,8 @@ pass only the immutable `sha256:` ID to DComp or persisted instance state.
 ### 6.3 Gateway image
 
 Cyclo MUST build the gateway from its source context, which includes the
-Component and Provider protocol packages, under the stable gateway tag.
+Component, Gateway, and Provider protocol packages, under the stable gateway
+tag.
 
 `cyclo gateway build` MUST invoke the gateway build, apply the complete system,
 and restart the gateway. Other required images follow their ordinary build
@@ -430,9 +433,9 @@ completed image MUST preserve:
 
 The entrypoint MUST drop to the mapped invoking UID/GID before writing any
 team-controlled path. Under that identity it MUST copy Cyclo's read-only Pi
-settings template into the team's realm-scoped Pi state and then execute the
-team runtime. Cyclo MUST refuse team build or execution when the host UID is
-zero.
+settings template into the team's runtime-specific Pi state and then execute
+the team runtime. Cyclo MUST refuse team build or execution when the host UID
+is zero.
 A queue-only one-shot administration mode MAY skip Pi initialization, but only
 when Docker starts it directly as the mapped non-root identity and without
 receiving a Pi mount. Host UID zero MUST be rejected.
@@ -456,8 +459,9 @@ Before staging that snapshot, Cyclo MUST walk and open the host path without
 following any symlink, require a regular file, and enforce a fixed size bound.
 The one-shot container MUST NOT receive the original project path.
 
-The one-shot container MUST carry a realm ownership label so a later
-serialized queue operation can remove an abandoned predecessor.
+The one-shot container MUST carry an ownership label scoped to the Cyclo
+runtime so a later serialized queue operation can remove an abandoned
+predecessor.
 
 Cyclo MUST build the common team image under its stable tag with the mapped host
 UID/GID as build arguments. A derived team image MUST use a stable tag
@@ -476,8 +480,10 @@ Cyclo MUST emit:
 - one component for each standalone `host.conf` component; and
 - one stable generated component name for each running instance.
 
-The gateway MUST expose `cyclo.provider.v1.Provider` as `provider` and mount one
-DComp named volume at `/var/lib/cyclo-gateway`.
+The gateway MUST expose `cyclo.component.v1.Component`,
+`cyclo.gateway.v1.Discovery`, `cyclo.gateway.v1.Usage`,
+`cyclo.gateway.v1.Admin`, and `cyclo.provider.v1.Provider`, and mount one DComp
+named volume at `/var/lib/cyclo-gateway`.
 
 Every team MUST declare one Provider input named `provider` and link it to the
 outer Provider.
@@ -529,7 +535,7 @@ MUST be flushed so a successful publication survives host failure.
 
 The apply sequence is:
 
-1. acquire the Cyclo realm lock;
+1. acquire the Cyclo runtime state lock;
 2. validate persisted running-instance mount authority;
 3. run the required host Docker builds;
 4. compile and atomically publish the complete DComp system;
@@ -566,7 +572,7 @@ principal. Both attached containers are network peers.
 
 Cyclo MUST grant:
 
-- gateway egress;
+- gateway egress plus a dynamic `127.0.0.1:0 -> 50051` publication;
 - outer-Provider egress plus a dynamic `127.0.0.1:0 -> 50051` publication;
 - configured OpenAI-edge egress plus its fixed
   `IPV4:PORT -> 8080` publication, defaulting to `127.0.0.1:8080 -> 8080`;
@@ -579,10 +585,23 @@ The private team-to-Provider link MUST remain present in offline mode.
 Non-outer intermediate Providers MUST not receive an external base route from
 Cyclo.
 
-The host Provider client MUST call only `127.0.0.1` and MUST discover the
-current dynamic port from DComp status.
+Host Gateway and Provider clients MUST call only `127.0.0.1` and MUST discover
+the current dynamic ports from DComp status.
 
-### 8.3 Health
+### 8.3 Component standard I/O attachment
+
+DComp MUST provide a generic attachment operation for a verified running
+component. It MUST attach the caller's stdin, stdout, and stderr to the
+component container's fd 0, 1, and 2 streams without creating another
+container. The attachment is a temporary control connection, not an
+application RPC and not a component lifecycle operation.
+
+DComp MUST serialize writable attachments to one component, keep the addressed
+container generation stable for the attachment lifetime, and release the
+attachment when the caller disconnects. Detaching MUST NOT stop, restart, or
+replace the component.
+
+### 8.4 Health
 
 Every image MUST define a meaningful OCI health check. DComp reports Docker's
 container and health states; it does not mandate a health wire protocol.
@@ -643,52 +662,65 @@ DComp system non-operational.
 The long-running gateway is an ordinary DComp component. Only DComp may create,
 replace, restart, or remove that service container.
 
-### 10.2 One-shot tools
+### 10.2 Interfaces
 
-Login, per-account logout and rename, provider enumeration, and usage
-inspection MAY run the gateway image as one-shot Docker containers. These are
-administrative tools, not components.
+The running gateway MUST implement these `cyclo.gateway.v1` interfaces:
 
-Cyclo MUST:
+- `Discovery.ListProviders`, a read-only description of supported login
+  providers and authentication methods;
+- `Usage.GetUsage`, a read-only aggregate of the private usage ledger; and
+- `Admin.Login`, `Admin.Logout`, and `Admin.Rename`, which own all account
+  mutation.
 
-- give every tool a realm-scoped ownership label and unique name;
-- remove abandoned labeled tool containers before starting another;
-- use `--rm`;
-- mount the credential volume only when required;
-- obtain its physical Docker name from DComp's verified volume lookup;
-- mount it read-only for usage inspection;
-- use no network for API-key login, logout, rename, and provider enumeration;
-- grant ordinary bridge access only to interactive login flows; and
-- never print an API key supplied through an environment variable.
+Cyclo MUST call those interfaces through the gateway's dynamic loopback
+publication. These calls MUST require an already applied, running, healthy
+gateway. They MUST NOT build images, apply or repair the DComp system, mount the
+credential volume on the host, launch another container, or restart the gateway.
 
-### 10.3 Login ordering
+### 10.3 Concurrency
 
-Gateway login MUST:
+The gateway MUST serialize Admin Login, Logout, and Rename operations with each
+other. Interactive Admin work MUST NOT block Provider `ListModels` or `Infer`,
+Discovery, or Usage. Those read paths MUST use the current immutable in-process
+catalogue snapshot. A successful Admin operation MUST reload and atomically
+replace that snapshot before returning; an `Infer` already in progress MAY
+finish through the route it captured from the prior snapshot.
 
-1. build the gateway image through Docker;
-2. if necessary, apply only the fixed gateway component so DComp creates and
-   verifies the credential volume;
-3. complete and commit the credential update;
-4. restart only the gateway component; and
-5. require the gateway to become running and healthy.
+The gateway MUST atomically replace only the selected account in `auth.json`
+and reload the in-process catalogue before the Admin response. It MUST leave
+unrelated credentials and `usage.jsonl` unchanged. Pi-owned dynamic model
+catalogues MAY be persisted in a separate private account-scoped cache; its
+entry MUST follow account rename/logout. Rename MUST preserve the credential's
+concrete provider and MUST NOT overwrite an existing target account. Logout
+removes only Cyclo's local credential and MUST NOT claim to revoke a
+provider-side token or session. Failed validation or mutation MUST leave the
+prior credential document unchanged.
 
-If a complete desired system already exists, login MUST verify its DComp-owned
-gateway container and credential volume rather than applying unrelated
-Provider or team components.
+### 10.4 Login standard I/O
 
-If the host fails after credential commit, the committed store remains valid.
-A later `models`, `repair`, or other apply operation MUST recover service state.
+For Login, Cyclo MUST start a DComp standard-I/O attachment to the running
+gateway, wait until that attachment is established, and then invoke
+`Admin.Login`. The RPC lifetime defines the interactive operation boundary.
+The gateway reads prompts or secrets from its fd 0 and writes the interactive
+display to fd 1; fd 2 remains a distinct error stream. Cyclo MUST retain the
+attachment until the RPC completes and then detach without stopping the
+component.
 
-Per-account logout and rename MUST follow the same store preparation,
-credential commit, gateway-only restart, and readiness ordering. They MUST
-serialize with login and OAuth refresh, atomically replace only `auth.json`, and
-leave unrelated credentials and `usage.jsonl` unchanged. Rename MUST preserve
-the credential's concrete provider and MUST NOT overwrite an existing target
-account. Logout removes only Cyclo's local credential and MUST NOT claim to
-revoke a provider-side token or session. A failed validation or mutation MUST
-leave the prior credential document unchanged and MUST NOT restart the gateway.
+An API key supplied through a named environment variable MUST travel to the
+gateway through attached stdin and MUST NOT appear in Docker arguments, DComp
+arguments, or gateway RPC fields. Pre-supplied and piped keys MUST be consumed
+silently as one line. Terminal API-key setup MUST pass provider-owned prompts
+through attached standard I/O and MAY include selections and non-secret
+configuration fields in addition to hidden secret input.
+An unspecified Login authentication method MUST select OAuth when the provider
+offers it and otherwise select its native API-key or ambient-credential method.
+The Login response MUST report the concrete method selected.
+Logout and Rename are unary Admin calls and MUST NOT require a standard-I/O
+attachment.
 
-Destroying the store MUST resolve the existing realm gateway volume
+### 10.5 Store destruction
+
+Destroying the store MUST resolve the selected runtime's existing gateway volume
 through DComp, require exact confirmation of the returned name, stop the
 complete DComp system, and then delete that volume. It MUST NOT reapply a
 stopped gateway merely to destroy a surviving credential volume. Ordinary
@@ -765,7 +797,7 @@ persisted running-instance mount sources.
 
 ### 13.1 Cyclo state
 
-Cyclo state MUST use atomic regular files under one realm root:
+Cyclo state MUST use atomic regular files under one runtime state root:
 
 ```text
 STATE_ROOT/
@@ -785,12 +817,12 @@ STATE_ROOT/
   dcomp/
 ```
 
-For every realm, root ownership, groups, numeric modes, ACLs, and effective
-access MUST remain filesystem policy. Cyclo MUST NOT normalize or preflight the
-root against a preferred policy. Directory creation, file creation, locking,
-replacement, and synchronization MUST report their real operating-system
-errors. Generated immutable inputs MAY be made read-only where immutability is
-part of their data contract.
+For every runtime state root, ownership, groups, numeric modes, ACLs, and
+effective access MUST remain filesystem policy. Cyclo MUST NOT normalize or
+preflight the root against a preferred policy. Directory creation, file
+creation, locking, replacement, and synchronization MUST report their real
+operating-system errors. Generated immutable inputs MAY be made read-only where
+immutability is part of their data contract.
 
 `run.json` MUST contain domain facts only:
 
@@ -831,17 +863,18 @@ that path's metadata.
 
 ### 13.3 Gateway state
 
-Credentials and usage MUST live in the realm-scoped named Docker volume.
-DComp down/replacement MUST preserve declared volumes. Per-account logout may
-delete one credential from `auth.json`; only the explicit destroy-store
-operation may delete the volume or usage history.
+Credentials, Pi's dynamic model cache, and usage MUST live in the named Docker
+volume for that runtime. DComp down/replacement MUST preserve declared volumes.
+Per-account logout may delete one credential from `auth.json` and its model
+cache entry; only the explicit destroy-store operation may delete the volume or
+usage history.
 
 ## 14. Lifecycle operations
 
 ### 14.1 Serialization
 
-All Cyclo mutations of realm state or runtime composition MUST hold one
-exclusive host file lock. Read-only status operations SHOULD avoid that lock.
+All Cyclo mutations of runtime state or composition MUST hold one exclusive
+host file lock. Read-only status operations SHOULD avoid that lock.
 
 ### 14.2 Run
 
@@ -885,8 +918,14 @@ by ID.
 
 `cyclo shutdown` MUST derive the DComp system name from the selected Cyclo
 state root. It MUST remove every managed component container and transient
-network in that realm, then observe DComp status and fail unless no runtime
-component or network remains recorded.
+network in that runtime, then observe DComp status and fail unless no component
+or network remains recorded.
+
+When DComp reports an interrupted operation, shutdown MUST first request a safe
+abort. If DComp cannot abort because a create result is unresolved, shutdown
+MUST request exact-operation recovery and then retry abort if recovery itself
+cannot finish the operation. It MUST NOT call `down` while an operation remains
+recorded.
 
 Shutdown MUST preserve Cyclo instance intent, AgentWS state, gateway credential
 and usage state, and all other declared persistent volumes. A later repair MAY
@@ -934,10 +973,9 @@ Provider restart MUST first apply the current global composition, verify the
 configured Provider components, then ask DComp to restart those committed
 components.
 
-Gateway restart MUST prepare only the gateway/store boundary and restart the
-committed gateway component. Generic component restart MUST inspect the
-committed DComp status, reject an absent component, and restart that exact
-component without reconciling `host.conf` or instance intent.
+Gateway restart and generic component restart MUST inspect the committed DComp
+status, reject an absent or unusable component, and restart that exact component
+without reconciling `host.conf` or instance intent.
 
 Restart MUST NOT create a parallel container lifecycle path.
 
@@ -1028,28 +1066,27 @@ safely supersede it before applying a new target.
 Cyclo MUST NOT infer success or failure from a timeout alone, and MUST NOT
 implement speculative rollback around DComp.
 
-### 16.4 One-shot gateway interruption
+### 16.4 Standard-I/O attachment interruption
 
-Every one-shot gateway tool container MUST carry a realm ownership
-label. Before the next tool operation, Cyclo MUST enumerate and forcibly remove
-abandoned containers with that exact label.
-
-Credential-volume deletion MUST never be part of abandoned-tool cleanup.
+DComp MUST address an attachment by the verified current container ID and keep
+that generation stable until detachment. If Cyclo or `dcomp attach` is
+interrupted, the attachment MUST close without removing, stopping, restarting,
+or replacing the component. Attachment cleanup MUST never delete the gateway
+credential volume.
 
 ## 17. Required security invariants
 
-A conforming Cyclo 0.2 realm MUST preserve all of these:
+A conforming Cyclo 0.2 runtime MUST preserve all of these:
 
-1. Only the gateway service and bounded gateway administration tools can mount
-   the credential volume.
+1. Only the gateway component can mount the credential volume.
 2. No runtime component receives the Docker socket.
 3. No runtime component receives Cyclo or DComp host state.
 4. A team receives only its team repository, declared project mounts,
-   realm-scoped queue/Pi state, generated project file, and outer Provider
+   runtime-specific queue/Pi state, generated project file, and outer Provider
    link.
 5. A Provider receives only its image policy, declared volumes, egress policy,
    and declared links.
-6. Host-side Provider RPC is loopback-only.
+6. Host-side Gateway and Provider RPC is loopback-only.
 7. Every DComp runtime image is addressed by immutable ID.
 8. Running team workloads as host root is rejected.
 9. Protected and overlapping bind sources are rejected.
@@ -1059,8 +1096,8 @@ A conforming Cyclo 0.2 realm MUST preserve all of these:
     unauthenticated.
 12. Separate state roots never authorize adoption of each other's DComp-owned
     resources.
-13. The default realm grants state access only to root and its explicit trusted
-    Unix group; private realms remain owner-only.
+13. Runtime state access follows the host filesystem's ownership, group, mode,
+    and ACL policy; Cyclo does not impose another access policy.
 
 ## 18. Acceptance criteria
 
@@ -1113,8 +1150,8 @@ A release implementation SHOULD demonstrate:
 
 ### 18.5 Persistence and failure
 
-- the default realm, `--local`, and explicit-root selections bind the specified
-  state and `host.conf` pairs;
+- the default runtime, `--local`, and explicit-root selections bind the
+  specified state and `host.conf` pairs;
 - usable state paths succeed regardless of ownership, group, mode, or ACL
   representation, while real filesystem denials are reported;
 - run/start/stop persist intent before final apply;
@@ -1128,15 +1165,18 @@ A release implementation SHOULD demonstrate:
   `done` or `failed`;
 - interrupted repetition reuses that exact notification, while collision or
   publication failure leaves the source nonterminal;
-- forget requires stopped intent and exact confirmation; and
-- a killed one-shot gateway tool is cleaned without deleting credentials.
+- forget requires stopped intent and exact confirmation;
+- a killed standard-I/O attachment leaves the gateway component running and
+  does not delete credentials; and
+- concurrent Admin mutations serialize while gateway reads continue against a
+  complete catalogue snapshot.
 
 ### 18.6 Security
 
 - team and intermediate Provider containers cannot see the credential volume;
 - no component has the Docker socket;
 - link networks contain only their declared endpoints;
-- host Provider publication is loopback-only;
+- host Gateway and Provider publication is loopback-only;
 - OpenAI-edge HTTP publication defaults to loopback and any wider bind requires
   explicit host configuration;
 - normal and offline network policies differ as specified; and

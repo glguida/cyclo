@@ -9,6 +9,13 @@ WORKDIR /opt/cyclo/protocol/component
 RUN npm ci --omit=dev
 
 WORKDIR /opt/cyclo
+COPY protocol/gateway/package.json protocol/gateway/package-lock.json ./protocol/gateway/
+COPY protocol/gateway/gen ./protocol/gateway/gen
+
+WORKDIR /opt/cyclo/protocol/gateway
+RUN npm ci --omit=dev
+
+WORKDIR /opt/cyclo
 COPY protocol/provider/package.json protocol/provider/package-lock.json ./protocol/provider/
 COPY protocol/provider/src ./protocol/provider/src
 COPY protocol/provider/gen ./protocol/provider/gen

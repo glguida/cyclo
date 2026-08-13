@@ -1,28 +1,13 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from .docker_cli import DockerCLI
 from .errors import CycloError
-
-
-_MAX_DOCKER_DIAGNOSTIC_CHARS = 16_384
-_TRUNCATED_DIAGNOSTIC_PREFIX = "[earlier Docker output omitted]\n"
-
-
-def _bounded_diagnostic(output: str) -> str:
-    detail = output.strip()
-    if len(detail) <= _MAX_DOCKER_DIAGNOSTIC_CHARS:
-        return detail
-    tail_size = _MAX_DOCKER_DIAGNOSTIC_CHARS - len(
-        _TRUNCATED_DIAGNOSTIC_PREFIX
-    )
-    return _TRUNCATED_DIAGNOSTIC_PREFIX + detail[-tail_size:]
 
 
 @dataclass(frozen=True)
@@ -40,18 +25,27 @@ class Image:
 class Images:
     """Small Docker image builder; it owns no container lifecycle."""
 
-    def __init__(self, *, endpoint: str | None = None) -> None:
-        self.endpoint = endpoint
+    def __init__(
+        self,
+        *,
+        endpoint: str | None = None,
+        docker: DockerCLI | None = None,
+    ) -> None:
+        self._docker = docker or DockerCLI(endpoint=endpoint)
+
+    @property
+    def endpoint(self) -> str | None:
+        return self._docker.endpoint
+
+    @endpoint.setter
+    def endpoint(self, value: str | None) -> None:
+        self._docker.endpoint = value
 
     def environment(self) -> dict[str, str]:
-        environment = os.environ.copy()
-        if self.endpoint:
-            environment["DOCKER_HOST"] = self.endpoint
-            environment.pop("DOCKER_CONTEXT", None)
-        return environment
+        return self._docker.environment()
 
     def inspect(self, reference: str, *, missing_ok: bool = False) -> Image | None:
-        result = self.command(
+        result = self._docker.run(
             ["image", "inspect", "--", reference],
             check=not missing_ok,
         )
@@ -122,7 +116,7 @@ class Images:
                     str(selected_context),
                 )
             )
-            self.command(command)
+            self._docker.run(command)
             image = self.inspect(reference)
             assert image is not None
             try:
@@ -161,32 +155,3 @@ class Images:
                     f"{key} label"
                 )
         return image
-
-    def command(
-        self,
-        arguments: Sequence[str],
-        *,
-        check: bool = True,
-        input_data: str | None = None,
-        capture: bool = True,
-    ) -> subprocess.CompletedProcess[str]:
-        """Run a Docker command using this realm's endpoint."""
-
-        try:
-            result = subprocess.run(
-                ["docker", *arguments],
-                check=False,
-                text=True,
-                input=input_data,
-                capture_output=capture,
-                env=self.environment(),
-            )
-        except OSError as exc:
-            raise CycloError(f"cannot execute Docker: {exc}") from exc
-        if check and result.returncode != 0:
-            detail = _bounded_diagnostic(result.stderr or result.stdout or "")
-            raise CycloError(
-                f"Docker command failed ({result.returncode})"
-                + (f": {detail}" if detail else "")
-            )
-        return result

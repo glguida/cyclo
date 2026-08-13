@@ -10,20 +10,22 @@ Cyclo turns four kinds of operator-owned input into a running agentic system:
 - project definitions with explicit filesystem authority.
 
 Cyclo is a host CLI and compiler. It is not a daemon, proxy, scheduler, or
-container lifecycle engine. DComp is the sole lifecycle engine. It validates
-and reconciles the Docker components, direct interface links, networks,
-volumes, and interrupted operations described by Cyclo.
+long-lived component lifecycle engine. DComp is the sole lifecycle engine for
+the deployed system: it validates and reconciles its Docker components, direct
+interface links, networks, volumes, and interrupted operations. Cyclo owns a
+separate, non-durable runtime-tool boundary for confined AgentWS task
+administration.
 
 After startup, inference travels directly between components. Neither the Cyclo
 CLI nor DComp is in that data path.
 
 ## Components
 
-One Cyclo realm contains these runtime component classes:
+One Cyclo runtime contains these long-lived component classes:
 
 | Component | Responsibility | Persistent authority |
 | --- | --- | --- |
-| Gateway | Provider login, credential refresh, native upstream calls, model catalogue, usage ledger | Gateway credential volume |
+| Gateway | Discovery, credential administration, Provider calls, model catalogue, usage ledger | Gateway credential volume |
 | Intermediate Provider | Transform, route, filter, pool, or observe Provider traffic | Only its declared volumes, if any |
 | OpenAI edge | Standalone OpenAI Responses HTTP endpoint consuming one Provider | None |
 | Team | AgentWS workers, Pi, project tools, read-only AgentWS viewer | Its queue and Pi directories |
@@ -37,20 +39,21 @@ The host also runs two short-lived programs:
 
 | Program | Responsibility |
 | --- | --- |
-| `cyclo` | Parse domain configuration, build images, persist instance intent, compile the global DComp system, invoke administrative tools |
+| `cyclo` | Parse domain configuration, build images, persist instance intent, compile the global DComp system, and call component interfaces |
 | `dcomp` | Validate and apply that system, own Docker lifecycle state, report component/network status, recover interrupted operations |
 
 DComp is an external executable. Cyclo discovers it through `CYCLO_DCOMP` or
-`PATH`, requires machine API version 1, and gives it
-`STATE_ROOT/dcomp` as its realm-scoped state directory.
+`PATH`, requires DComp 0.1.2 or newer with machine API version 1, and gives it
+`STATE_ROOT/dcomp` as its runtime-specific state directory.
 Docker resource names owned by DComp are opaque to Cyclo. Administrative code
-resolves the gateway's declared `credentials` volume through
-`dcomp volume --json`; it does not reproduce DComp's naming rules.
+resolves the gateway's declared `credentials` volume through `dcomp volume
+--json` only for explicit store destruction; ordinary gateway administration
+stays inside the running component.
 
-## One realm-wide system
+## One DComp system per runtime
 
-The canonical Cyclo state root produces a stable realm identifier and a single
-DComp system named `cyclo-<realm-id>`. Every apply compiles:
+The canonical Cyclo state root produces a stable runtime identifier and a single
+DComp system named `cyclo-<runtime-id>`. Every apply compiles:
 
 1. the fixed gateway;
 2. every Provider component declared by the selected `host.conf`;
@@ -102,16 +105,16 @@ provider NAME SOURCE [context=PATH] INPUT=COMPONENT.OUTPUT ... [-- ARGUMENT ...]
 component openai [bind=IPV4] [port=PORT]
 ```
 
-The default realm combines `/etc/cyclo/host.conf` with state in
-`/var/lib/cyclo`. `--local` selects a self-contained private XDG realm for the
+The default runtime combines `/etc/cyclo/host.conf` with state in
+`/var/lib/cyclo`. `--local` selects a self-contained private XDG runtime for the
 current user. It, an explicit `--state-root`, and `CYCLO_STATE_ROOT` all read
 `STATE_ROOT/host.conf`; therefore configuration, gateway logins, teams, and
-runtime state stay in one realm.
+runtime state all remain associated with the same Cyclo runtime.
 
 Host configuration selects the Provider and standalone-component plane. Team
-definitions and running/stopped intent are stored under the same realm's
+definitions and running/stopped intent are stored under the same runtime's
 `instances/` tree, not in `host.conf`. Gateway accounts and usage live in that
-realm's gateway volume. Thus changing to a different `host.conf` necessarily
+runtime's gateway volume. Thus changing to a different `host.conf` necessarily
 changes the state root, gateway logins, teams, and DComp system.
 
 The gateway is implicit and always exposes `gateway.provider`. An empty file
@@ -180,7 +183,7 @@ context describing the mounted projects.
 ## Builds and image identity
 
 Cyclo owns image construction; DComp deliberately does not build or pull
-images. Cyclo uses stable tags scoped by realm, component kind, Cyclo
+images. Cyclo uses stable tags scoped by runtime ID, component kind, Cyclo
 version, and—where necessary—Provider or team identity.
 
 Whenever an operation needs a built host or team image, Cyclo invokes
@@ -240,6 +243,8 @@ file, or Docker socket is needed.
 External routing is explicit:
 
 - the gateway has egress for native provider calls;
+- the gateway has a dynamic loopback publication for host-side Discovery,
+  Usage, and Admin calls;
 - the outer Provider has an externally routed base network because Cyclo
   publishes its Provider port on a dynamic loopback port for host-side calls;
 - a normal team has egress and may publish its AgentWS viewer;
@@ -248,8 +253,8 @@ External routing is explicit:
 - non-outer intermediate providers have no external base network unless the
   generated system explicitly grants one.
 
-The host-side Provider client accepts only `127.0.0.1` and obtains the current
-dynamic port from DComp status.
+Host-side gateway and Provider clients accept only `127.0.0.1` and obtain their
+current dynamic ports from DComp status.
 
 ## Provider data plane
 
@@ -295,7 +300,7 @@ AgentWS code is image content, not a host bind mount. A running team receives:
 /agentws/agents            durable writable agent state
 /agentws/project.cyclo     generated read-only project view
 /opt/cyclo/pi-settings.json generated read-only Pi settings template
-/home/cyclo/.pi            realm-scoped writable Pi state
+/home/cyclo/.pi            runtime-specific writable Pi state
 /team                      team repository, ro or rw
 /workspace/<name>          each rw project mount
 /readonly/<name>           each ro supporting mount
@@ -311,6 +316,9 @@ no network, project, team, Pi, credential, or Docker authority; it receives only
 the task/job queue mounts required by that operation and starts directly as the
 mapped non-root identity. Task and explicit job creation mount a bounded,
 link-resistant snapshot staged under Cyclo state, never the live project path.
+These tool containers are not inserted into the desired DComp system and carry
+no persistent lifecycle record. `RuntimeTools` is their only Docker lifecycle
+owner; the image builder exposes no generic container command path.
 
 The host must not be root. The base image is built for the invoking user's
 UID/GID. The entrypoint starts with image root only to select that identity.
@@ -341,7 +349,7 @@ configuration entries.
 
 ## Operations
 
-Mutating Cyclo commands serialize through one realm lock. The important
+Mutating Cyclo commands serialize through one runtime state lock. The important
 operations are:
 
 - `run`: validate current project/team sources, ensure the provider system,
@@ -349,9 +357,10 @@ operations are:
   complete system;
 - `start`: change a persisted instance to running and apply;
 - `stop`: change selected instances to stopped and apply;
-- `shutdown`: remove every runtime container and transient network for the
-  selected realm, verify their absence, and preserve instance intent and
-  persistent volumes;
+- `shutdown`: abort interrupted DComp work when possible, resolve ambiguous
+  creates when necessary, remove every deployed component and transient network
+  for the selected runtime, verify their absence, and preserve instance intent
+  and persistent volumes;
 - `forget`: require stopped intent, apply to prove absence, then delete the
   instance and AgentWS state;
 - `refresh`: re-read and build all running project/team replacements, validate
@@ -360,10 +369,13 @@ operations are:
 - `repair`: apply the current host configuration and persisted instance intent,
   running the required host Docker builds and resuming interrupted DComp work;
 - `models`: apply the system and query the outer Provider catalogue; and
-- `gateway login/logout/rename`: prepare only the fixed gateway/store boundary,
-  atomically update the private credential store, and restart the gateway. They
-  do not reconcile unrelated Provider or team components; logout is local
-  removal rather than provider-side revocation.
+- `gateway providers/usage`: call read-only interfaces on the running gateway;
+- `gateway login`: attach the terminal fd 0/1/2 streams to the running gateway
+  while calling its Admin.Login interface; and
+- `gateway logout/rename`: call unary Admin operations on the running gateway.
+  These commands do not reconcile or restart components. All Admin operations
+  are serialized inside the gateway; logout is local removal rather than
+  provider-side revocation.
 
 `ps`, `inspect`, `logs`, generic component inspection/restart,
 `providers status`, `gateway status`, `doctor`, and the fleet dashboard inspect
@@ -379,7 +391,7 @@ non-operational until the configuration or component is fixed.
 
 The trusted administrative domain is the host OS, Cyclo CLI, DComp executable
 and state, Docker daemon, operator-approved configuration, image build inputs,
-and every host account granted access to the default realm's state. Such
+and every host account granted access to the default runtime's state. Such
 accounts can administer the same gateway accounts, Providers, teams, queues,
 and lifecycle.
 The primary hostile workload is arbitrary code inside a team container.
@@ -412,7 +424,12 @@ The fleet and AgentWS dashboards are unauthenticated. Their default bind is
 loopback. A non-loopback deployment must use a trusted network boundary or
 authenticated reverse proxy.
 
+The gateway's host-side Discovery, Usage, and Admin endpoint is likewise
+loopback-only and has no per-request authentication. Local processes able to
+reach that dynamic port are within the host administration boundary. Team
+containers do not share the host loopback namespace.
+
 Separate state roots prevent accidental resource adoption and name collisions;
 they are not a security boundary against the trusted host, other accounts with
-realm access, or the Docker administrator. Stronger tenant isolation requires
-separate OS or VM domains.
+access to the runtime state, or the Docker administrator. Stronger tenant
+isolation requires separate OS or VM domains.

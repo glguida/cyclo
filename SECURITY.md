@@ -8,10 +8,10 @@ releases may be asked to upgrade instead of receiving a backport.
 
 ## Trust model
 
-A Cyclo realm treats these as one trusted administrative domain:
+A Cyclo runtime treats these as one trusted administrative domain:
 
 - the host operating system and account running Cyclo;
-- every host account granted access to the default realm's state root;
+- every host account granted access to the default runtime's state root;
 - the Cyclo package and state root;
 - the DComp executable and its state;
 - the selected local Docker daemon;
@@ -32,8 +32,10 @@ must use distinct OS or VM domains.
 ## Credential boundary
 
 Physical API keys, OAuth access tokens, and refresh tokens exist only in the
-gateway's named Docker volume and gateway process. Cyclo's one-shot login and
-usage tools mount that volume only for their bounded administrative operation.
+gateway's named Docker volume and gateway process. Cyclo administers them
+through the running gateway's versioned interfaces; it does not mount the
+credential volume for login, logout, rename, discovery, or usage. Interactive
+login uses a temporary DComp attachment to the gateway's standard streams.
 
 Team and intermediate Provider components receive:
 
@@ -59,18 +61,19 @@ This is a network capability, not a cryptographic identity. Every endpoint on a
 link network is mutually reachable at the network layer. Components must not
 expose unrelated services on their interface listener.
 
-The gateway has external egress for native provider calls. The outer Provider
-has a loopback-published port for host catalogue operations. Normal teams have
-external egress and may publish an AgentWS viewer. `--offline` removes both
-direct team egress and viewer publication while preserving the private Provider
-link.
+The gateway has external egress for native provider calls and a
+loopback-published port for host Discovery, Usage, and Admin operations. The
+outer Provider has a separate loopback-published port for host catalogue
+operations. Normal teams have external egress and may publish an AgentWS viewer.
+`--offline` removes both direct team egress and viewer publication while
+preserving the private Provider link.
 
 An installed Provider is trusted with every inference request and response
 explicitly routed through it. It does not receive gateway credentials or
 unrelated link networks. Cyclo's transparent Provider transport does not
 provide semantic filtering, per-team quotas, or confidentiality from
 components on the selected path. Add an explicit policy component or use a
-separate realm when those controls are required.
+separate Cyclo runtime when those controls are required.
 
 The external model service necessarily receives data sent for inference.
 `--offline` prevents direct team egress; it does not make inference local.
@@ -107,8 +110,8 @@ self-modification.
 AgentWS code is baked into the image. Only task, job, and agent state
 directories are writable binds below `/agentws`; the generated
 `/agentws/project.cyclo` is read-only. Pi state is scoped to one instance. In
-the default realm those mutable paths are available to the trusted operator
-group; private realms keep them owner-only. No team container receives another
+the default runtime those mutable paths are available to the trusted operator
+group; private runtimes keep them owner-only. No team container receives another
 team's state binds.
 
 `cyclo task` uses allowlisted, one-shot AgentWS tools in the immutable team
@@ -127,7 +130,7 @@ Provider and team Dockerfiles are trusted host programs. Running Cyclo may
 execute them through the Docker daemon before any runtime isolation exists.
 Review their source, base images, package installation, and build context.
 
-Cyclo runs Docker builds under stable realm/version tags, validates the
+Cyclo runs Docker builds under stable runtime/version tags, validates the
 completed images, and gives DComp immutable image IDs. Docker owns context
 filtering and cache reuse. The immutable ID protects an applied runtime from a
 later tag change; it does not make an untrusted build recipe safe or prove
@@ -137,26 +140,26 @@ Cyclo refuses to build or run team workloads as host root. Its common team image
 maps the invoking UID/GID, starts through a fixed root entrypoint, and drops
 privileges before AgentWS starts.
 
-## State and realm boundaries
+## State and runtime boundaries
 
 Cyclo owns domain intent, AgentWS queues, Pi state, and generated system files.
 DComp owns lifecycle state below `STATE_ROOT/dcomp` and Docker object
 reconciliation. Cyclo communicates with DComp only through machine API version
 1 and never parses DComp-owned files.
 
-The first operation that needs Docker binds a realm to one canonical
+The first operation that needs Docker binds a runtime to one canonical
 local Unix socket. Later attempts to select another endpoint fail. Remote
 Docker endpoints are unsupported.
 
 Different canonical state roots produce different DComp system and Docker
-resource names. This prevents accidental cross-realm adoption and name
+resource names. This prevents accidental cross-runtime adoption and name
 collision. It is not isolation from the shared host, other authorized users, or
 Docker administrator.
 
-The default realm combines `/etc/cyclo/host.conf` with state in
+The default runtime combines `/etc/cyclo/host.conf` with state in
 `/var/lib/cyclo`. Cyclo does not require or normalize an ownership, group, mode,
-or ACL policy for the realm root. Any account the host permits to use a realm
-is a full realm administrator, not a read-only observer.
+or ACL policy for the runtime root. Any account the host permits to use a
+runtime is a full runtime administrator, not a read-only observer.
 
 ## User interfaces
 
@@ -164,6 +167,12 @@ The fleet dashboard and per-team AgentWS viewers are read-only and
 unauthenticated. Their default bind is `127.0.0.1`. Do not expose them on an
 untrusted LAN or public network. Use a trusted network boundary or an
 authenticated TLS reverse proxy for non-loopback access.
+
+The gateway's dynamic host endpoint is also loopback-only and has no
+per-request authentication. It includes credential-changing Admin operations,
+not only read-only Discovery and Usage. Any host process able to reach that
+port is inside the gateway administration boundary. Team containers do not
+share the host loopback namespace.
 
 Logs, prompts, model output, project descriptions, and queue files may contain
 sensitive project data. Redact them before sharing. Cyclo does not provide an
@@ -184,7 +193,7 @@ or Docker authority into teams:
 
 An extension receives exactly the Provider traffic and links assigned to it.
 Its existence is not itself a security guarantee; its implementation and
-configuration remain trusted realm inputs.
+configuration remain trusted runtime inputs.
 
 ## Dependency audit policy
 

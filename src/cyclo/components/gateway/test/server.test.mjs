@@ -4,6 +4,7 @@ import test from "node:test";
 
 import { Code, ConnectError, createClient } from "@connectrpc/connect";
 import { Component, HealthStatus } from "@cyclo/component/contract";
+import { Admin, Discovery, Usage } from "@cyclo/gateway-protocol/contract";
 import {
   closeComponentServer,
   listenComponentServer,
@@ -15,14 +16,20 @@ import { checkGatewayHealth } from "../src/healthcheck.mjs";
 import { runGateway } from "../src/main.mjs";
 import { createGatewayServer } from "../src/server.mjs";
 
-test("serves Component and Provider over one HTTP/1.1 TCP port", async () => {
+test("serves component, discovery, admin, and provider interfaces on one port", async () => {
   await withGateway(async ({ target, services }) => {
     const transport = createDockerTransport(target);
     const component = createClient(Component, transport);
+    const discovery = createClient(Discovery, transport);
+    const usage = createClient(Usage, transport);
+    const admin = createClient(Admin, transport);
     const provider = createClient(Provider, transport);
 
     assert.equal((await component.health({})).status, HealthStatus.READY);
     assert.deepEqual((await provider.listModels({})).models, []);
+    assert.deepEqual((await discovery.listProviders({})).providers, []);
+    assert.equal((await usage.getUsage({})).version, 1);
+    assert.equal((await admin.logout({ account: "work" })).account, "work");
 
     const payloads = [];
     for await (const response of provider.infer({
@@ -97,6 +104,27 @@ function fakeServices({ waitForCancellation = false } = {}) {
     component: {
       health() {
         return { status: services.status, message: "test" };
+      },
+    },
+    discovery: {
+      listProviders() {
+        return { providers: [] };
+      },
+    },
+    usage: {
+      getUsage() {
+        return { version: 1 };
+      },
+    },
+    admin: {
+      login(request) {
+        return { account: request.account || request.provider };
+      },
+      logout(request) {
+        return { account: request.account };
+      },
+      rename(request) {
+        return { account: request.account, newAccount: request.newAccount };
       },
     },
     provider: {

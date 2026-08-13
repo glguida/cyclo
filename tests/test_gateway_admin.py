@@ -1,12 +1,17 @@
 from __future__ import annotations
 
-import subprocess
+import io
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from cyclo.dcomp import DCompComponentStatus, DCompStatus
+from cyclo.dcomp import (
+    DCompComponentStatus,
+    DCompPublishedPort,
+    DCompStatus,
+)
 from cyclo.errors import CycloError
 from cyclo.gateway_admin import GatewayAdmin
 from cyclo.runtime import CycloRuntime
@@ -14,6 +19,7 @@ from cyclo.state import StateStore
 
 
 VOLUME_NAME = "opaque-volume-from-dcomp"
+GATEWAY_PORT = 49152
 
 
 def component(
@@ -31,7 +37,14 @@ def component(
         health=health,
         exit_code=0,
         problem=problem,
-        published_ports=(),
+        published_ports=(
+            DCompPublishedPort(
+                protocol="tcp",
+                host_ip="127.0.0.1",
+                host_port=GATEWAY_PORT,
+                container_port=50051,
+            ),
+        ),
     )
 
 
@@ -58,403 +71,355 @@ def status(
     )
 
 
-class FakeImages:
-    def __init__(self) -> None:
-        self.calls: list[tuple[list[str], dict[str, object]]] = []
+class FakeTools:
+    endpoint = None
 
-    def command(self, arguments, **options):
-        selected = list(arguments)
-        self.calls.append((selected, dict(options)))
-        if selected[:3] == ["container", "ls", "--all"]:
-            return subprocess.CompletedProcess(selected, 0, "", "")
-        return subprocess.CompletedProcess(selected, 0, "", "")
+    def __init__(self) -> None:
+        self.deleted_volumes: list[str] = []
+
+    def delete_released_volume(self, name: str) -> None:
+        self.deleted_volumes.append(name)
 
 
 class FakeDComp:
-    def __init__(self, *, volume_available: bool = True) -> None:
-        self.calls: list[tuple[str, ...]] = []
-        self.volume_available = volume_available
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ...]] = []
 
-    def volume(self, system: str, component: str, logical_name: str) -> str:
-        self.calls.append(("volume", system, component, logical_name))
-        if not self.volume_available:
-            raise CycloError("dcomp volume failed with status 1: volume is absent")
+    def require_compatible(self):
+        return SimpleNamespace(version="0.1.2", api_version=1)
+
+    @contextmanager
+    def attach(
+        self,
+        system: str,
+        component_name: str,
+        *,
+        input_data: str | None = None,
+    ):
+        self.calls.append(("attach", system, component_name, input_data))
+        yield
+
+    def volume(self, system: str, component_name: str, logical_name: str) -> str:
+        self.calls.append(("volume", system, component_name, logical_name))
         return VOLUME_NAME
 
     def restart(self, name: str, *components: str) -> None:
         self.calls.append(("restart", name, *components))
 
-    def resume(self, name: str) -> None:
-        self.calls.append(("resume", name))
-
-    def down(self, name: str) -> None:
-        self.calls.append(("down", name))
-
-
-class RuntimeDComp(FakeDComp):
-    executable = "/usr/bin/dcomp"
-
-    def __init__(self, observed: DCompStatus) -> None:
-        super().__init__()
-        self.observed = observed
-
-    def status(self, _name: str) -> DCompStatus:
-        return self.observed
-
 
 class FakeRuntime:
     def __init__(
         self,
-        *statuses: DCompStatus,
-        volume_available: bool = True,
+        observed: DCompStatus | None = None,
+        *,
         waited: DCompStatus | None = None,
     ) -> None:
-        self._statuses = list(statuses) or [status(component())]
-        self._waited = waited or status(component())
+        self.observed = observed or status(component())
+        self.waited = waited or status(component())
         self.status_calls = 0
-        self.apply_gateway_calls = 0
-        self.images = FakeImages()
-        self.dcomp = FakeDComp(volume_available=volume_available)
-        self.store = SimpleNamespace(list=lambda: [], system="123456789abc")
+        self.gateway_port_calls = 0
+        self.shutdown_calls = 0
+        self.dcomp = FakeDComp()
+        self.tools = FakeTools()
         self.name = "cyclo-test"
 
     def status(self) -> DCompStatus:
-        index = min(self.status_calls, len(self._statuses) - 1)
         self.status_calls += 1
-        return self._statuses[index]
+        return self.observed
 
-    def apply_gateway(self):
-        self.apply_gateway_calls += 1
-        return SimpleNamespace(status=self._waited)
+    def gateway_port(self, selected: DCompStatus) -> int:
+        assert selected is self.observed
+        self.gateway_port_calls += 1
+        return GATEWAY_PORT
 
     def wait_status(self) -> DCompStatus:
-        return self._waited
+        return self.waited
 
-    def build_gateway(self):
-        return SimpleNamespace(id="sha256:" + "a" * 64)
+    def shutdown(self) -> DCompStatus:
+        self.shutdown_calls += 1
+        return status(desired=False)
 
 
-def test_api_key_environment_is_passed_only_on_stdin() -> None:
-    calls: list[tuple[tuple[str, ...], str | None, bool]] = []
-    runtime = FakeRuntime(status(component()))
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
+def test_discovery_is_one_read_only_component_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = FakeRuntime()
+    calls: list[int] = []
+    monkeypatch.setattr(
+        "cyclo.gateway_client.list_login_providers",
+        lambda port: calls.append(port)
+        or (
+            {
+                "id": "openai-codex",
+                "description": "OpenAI Codex subscription",
+                "oauth": True,
+                "api_key": False,
+            },
+        ),
+    )
 
-    def tool(_image, command, **options):
-        calls.append(
-            (
-                tuple(command),
-                options["input_data"],
-                options["interactive"],
-            )
-        )
-        return subprocess.CompletedProcess(command, 0, "", "")
+    output = GatewayAdmin(runtime).providers()  # type: ignore[arg-type]
 
-    admin._tool = tool  # type: ignore[method-assign]
-    admin.login(
-        ("openai", "--api-key-env", "SECRET"),
+    assert calls == [GATEWAY_PORT]
+    assert "openai-codex" in output
+    assert "cyclo gateway login openai-codex" in output
+    assert runtime.status_calls == 1
+    assert runtime.dcomp.calls == []
+
+
+def test_usage_is_one_read_only_component_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = FakeRuntime()
+    report = {"version": 1, "totals": {}, "by_provider": {}, "by_model": {}}
+    monkeypatch.setattr(
+        "cyclo.gateway_client.get_usage",
+        lambda port: report if port == GATEWAY_PORT else None,
+    )
+
+    assert GatewayAdmin(runtime).usage() is report  # type: ignore[arg-type]
+    assert runtime.status_calls == 1
+    assert runtime.dcomp.calls == []
+
+
+def test_api_key_environment_uses_component_stdin_and_admin_rpc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = FakeRuntime()
+    output = io.StringIO()
+    calls: list[tuple[object, ...]] = []
+
+    def login(port: int, provider: str, **options: object):
+        calls.append((port, provider, options))
+        return {"account": "work", "authentication": "api_key"}
+
+    monkeypatch.setattr("cyclo.gateway_client.login", login)
+    GatewayAdmin(runtime, output=output).login(  # type: ignore[arg-type]
+        ("openai", "--as", "work", "--api-key-env", "SECRET"),
         environment={"SECRET": "private"},
     )
 
+    assert runtime.dcomp.calls == [
+        ("attach", "cyclo-test", "gateway", "private\n"),
+    ]
     assert calls == [
-        (("login", "openai", "--api-key-stdin"), "private\n", True),
+        (
+            GATEWAY_PORT,
+            "openai",
+            {
+                "account": "work",
+                "authentication": "api_key",
+                "interactive": False,
+            },
+        )
     ]
+    assert "private" not in repr(calls)
+    assert output.getvalue() == "stored api_key credential for work\n"
+
+
+def test_piped_api_key_is_line_framed_for_component_stdin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = FakeRuntime()
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "cyclo.gateway_client.login",
+        lambda _port, _provider, **options: calls.append(options)
+        or {"account": "openai", "authentication": "api_key"},
+    )
+
+    GatewayAdmin(
+        runtime,  # type: ignore[arg-type]
+        input_stream=io.StringIO("piped-key-without-newline"),
+        output=io.StringIO(),
+    ).login(("openai", "--api-key-stdin"))
+
     assert runtime.dcomp.calls == [
-        ("volume", "cyclo-test", "gateway", "credentials"),
-        ("restart", "cyclo-test", "gateway"),
+        ("attach", "cyclo-test", "gateway", "piped-key-without-newline\n"),
     ]
-    assert runtime.apply_gateway_calls == 0
-    assert "private" not in repr(calls[0][0])
+    assert calls == [
+        {"account": "", "authentication": "api_key", "interactive": False}
+    ]
+
+
+def test_oauth_login_inherits_stdio_and_does_not_restart_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = FakeRuntime()
+    monkeypatch.setattr(
+        "cyclo.gateway_client.login",
+        lambda port, provider, **options: {
+            "account": provider,
+            "authentication": "oauth",
+        },
+    )
+
+    GatewayAdmin(runtime, output=io.StringIO()).login(  # type: ignore[arg-type]
+        ("openai-codex",)
+    )
+
+    assert runtime.dcomp.calls == [
+        ("attach", "cyclo-test", "gateway", None),
+    ]
+
+
+def test_logout_and_rename_are_simple_admin_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = FakeRuntime()
+    output = io.StringIO()
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        "cyclo.gateway_client.logout",
+        lambda port, account: calls.append(("logout", port, account)) or account,
+    )
+    monkeypatch.setattr(
+        "cyclo.gateway_client.rename",
+        lambda port, account, new_account: calls.append(
+            ("rename", port, account, new_account)
+        )
+        or (account, new_account),
+    )
+    admin = GatewayAdmin(runtime, output=output)  # type: ignore[arg-type]
+
+    admin.logout("work")
+    admin.rename("work", "personal")
+
+    assert calls == [
+        ("logout", GATEWAY_PORT, "work"),
+        ("rename", GATEWAY_PORT, "work", "personal"),
+    ]
+    assert runtime.dcomp.calls == []
+    assert output.getvalue() == (
+        "removed stored credential for work\n"
+        "renamed stored credential work to personal\n"
+    )
 
 
 @pytest.mark.parametrize(
-    ("method", "arguments", "command"),
+    "observed",
     (
-        ("logout", ("work",), ("logout", "work")),
-        ("rename", ("work", "personal"), ("rename", "work", "personal")),
+        status(desired=False),
+        status(),
     ),
 )
-def test_account_mutation_uses_private_store_and_restarts_only_gateway(
-    method: str,
-    arguments: tuple[str, ...],
-    command: tuple[str, ...],
+def test_interface_calls_never_apply_an_absent_gateway(
+    observed: DCompStatus,
 ) -> None:
-    runtime = FakeRuntime(status(component()))
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
+    runtime = FakeRuntime(observed)
 
-    getattr(admin, method)(*arguments)
+    with pytest.raises(CycloError, match=r"not ready.*cyclo repair"):
+        GatewayAdmin(runtime).providers()  # type: ignore[arg-type]
 
-    run = next(call for call in runtime.images.calls if call[0][0] == "run")
-    docker_arguments, options = run
-    assert docker_arguments[docker_arguments.index("--network") + 1] == "none"
-    assert docker_arguments[docker_arguments.index("--mount") + 1] == (
-        f"type=volume,src={VOLUME_NAME},dst=/var/lib/cyclo-gateway"
-    )
-    assert docker_arguments[-len(command) :] == list(command)
-    assert "--interactive" not in docker_arguments
-    assert options["capture"] is False
-    assert runtime.dcomp.calls == [
-        ("volume", "cyclo-test", "gateway", "credentials"),
-        ("restart", "cyclo-test", "gateway"),
-    ]
-    assert runtime.apply_gateway_calls == 0
+    assert runtime.dcomp.calls == []
+    assert runtime.gateway_port_calls == 0
 
 
-def test_failed_account_mutation_does_not_restart_gateway() -> None:
-    runtime = FakeRuntime(status(component()))
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
+def test_interface_calls_distinguish_restart_from_repair() -> None:
+    unhealthy = FakeRuntime(status(component(status="exited", health="unhealthy")))
+    with pytest.raises(CycloError, match=r"cyclo gateway restart"):
+        GatewayAdmin(unhealthy).providers()  # type: ignore[arg-type]
 
-    def fail(*_args, **_options):
-        raise CycloError("gateway logout failed with status 1")
+    unverified = FakeRuntime(status(component(problem="stdio policy mismatch")))
+    with pytest.raises(CycloError, match=r"DComp verification.*cyclo repair"):
+        GatewayAdmin(unverified).providers()  # type: ignore[arg-type]
 
-    admin._tool = fail  # type: ignore[method-assign]
-
-    with pytest.raises(CycloError, match="gateway logout failed"):
-        admin.logout("work")
-
-    assert runtime.dcomp.calls == [
-        ("volume", "cyclo-test", "gateway", "credentials")
-    ]
+    assert unhealthy.dcomp.calls == []
+    assert unverified.dcomp.calls == []
 
 
-def test_prepare_store_applies_only_gateway_for_fresh_installation() -> None:
-    runtime = FakeRuntime(status(desired=False))
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
+def test_interface_calls_reject_pending_lifecycle_operation() -> None:
+    runtime = FakeRuntime(status(component(), operation="apply"))
 
-    assert admin._prepare_store() == VOLUME_NAME
+    with pytest.raises(CycloError, match=r"operation 'apply'.*cyclo repair"):
+        GatewayAdmin(runtime).usage()  # type: ignore[arg-type]
 
-    assert runtime.apply_gateway_calls == 1
-    assert runtime.dcomp.calls == [
-        ("volume", "cyclo-test", "gateway", "credentials")
-    ]
-    assert runtime.images.calls == []
+    assert runtime.dcomp.calls == []
 
 
-def test_prepare_store_resumes_pending_operation_before_volume_resolution() -> None:
-    runtime = FakeRuntime(
-        status(component(), operation="up"),
-        status(component()),
-    )
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
+def test_restart_is_the_only_account_command_that_restarts_gateway() -> None:
+    runtime = FakeRuntime(status(component(status="exited", health="unhealthy")))
 
-    assert admin._prepare_store() == VOLUME_NAME
+    GatewayAdmin(runtime).restart()  # type: ignore[arg-type]
 
-    assert runtime.status_calls == 2
-    assert runtime.dcomp.calls == [
-        ("resume", "cyclo-test"),
-        ("volume", "cyclo-test", "gateway", "credentials"),
-    ]
-    assert runtime.apply_gateway_calls == 0
-    assert runtime.images.calls == []
+    assert runtime.dcomp.calls == [("restart", "cyclo-test", "gateway")]
 
 
-@pytest.mark.parametrize(
-    "gateway",
-    (
-        None,
-        component(container_id=""),
-        component(status="missing"),
-    ),
-)
-def test_prepare_store_rejects_desired_system_without_gateway_container(
-    gateway: DCompComponentStatus | None,
-) -> None:
-    components = () if gateway is None else (gateway,)
-    runtime = FakeRuntime(status(*components))
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
+def test_restart_rejects_an_unverified_gateway() -> None:
+    runtime = FakeRuntime(status(component(problem="unexpected container policy")))
 
-    with pytest.raises(CycloError, match="gateway component is absent"):
-        admin._prepare_store()
+    with pytest.raises(CycloError, match=r"DComp verification.*cyclo repair"):
+        GatewayAdmin(runtime).restart()  # type: ignore[arg-type]
 
-    assert runtime.apply_gateway_calls == 0
-    assert runtime.images.calls == []
-
-
-def test_prepare_store_rejects_missing_gateway_volume() -> None:
-    runtime = FakeRuntime(status(component()), volume_available=False)
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
-
-    with pytest.raises(CycloError, match="dcomp volume failed"):
-        admin._prepare_store()
-
-    assert runtime.apply_gateway_calls == 0
-
-
-def test_login_reports_gateway_that_does_not_recover_after_restart() -> None:
-    runtime = FakeRuntime(
-        status(component()),
-        waited=status(
-            component(
-                status="exited",
-                health="unhealthy",
-                problem="credential catalogue failed",
-            )
-        ),
-    )
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
-    admin._tool = lambda *_args, **_kwargs: subprocess.CompletedProcess(  # type: ignore[method-assign]
-        (), 0, "", ""
-    )
-
-    with pytest.raises(
-        CycloError,
-        match="gateway did not become ready.*credential catalogue failed",
-    ):
-        admin.login(("openai", "--api-key-stdin"))
-
-    assert runtime.dcomp.calls == [
-        ("volume", "cyclo-test", "gateway", "credentials"),
-        ("restart", "cyclo-test", "gateway"),
-    ]
-
-
-def test_restart_prepares_and_restarts_only_gateway() -> None:
-    runtime = FakeRuntime(status(component()))
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
-
-    admin.restart()
-
-    assert runtime.apply_gateway_calls == 0
-    assert runtime.dcomp.calls == [
-        ("volume", "cyclo-test", "gateway", "credentials"),
-        ("restart", "cyclo-test", "gateway"),
-    ]
-    assert runtime.status_calls == 1
+    assert runtime.dcomp.calls == []
 
 
 def test_restart_reports_gateway_that_does_not_recover() -> None:
     runtime = FakeRuntime(
-        status(component()),
         waited=status(
             component(
                 status="exited",
                 health="unhealthy",
                 problem="catalogue failed",
             )
-        ),
+        )
     )
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
 
     with pytest.raises(
         CycloError,
         match="gateway did not become ready.*catalogue failed",
     ):
-        admin.restart()
+        GatewayAdmin(runtime).restart()  # type: ignore[arg-type]
 
 
-def test_destroy_store_resolves_name_without_reapplying_gateway() -> None:
+def test_destroy_store_resolves_exact_name_then_shuts_down() -> None:
     runtime = FakeRuntime(status(desired=False))
     admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
 
     assert admin.destroy_store(VOLUME_NAME) == VOLUME_NAME
-
-    assert runtime.status_calls == 0
-    assert runtime.apply_gateway_calls == 0
-    assert runtime.dcomp.calls == [
-        ("volume", "cyclo-test", "gateway", "credentials"),
-        ("down", "cyclo-test"),
-    ]
-    assert runtime.images.calls == [
-        (["volume", "rm", "--", VOLUME_NAME], {"check": False})
-    ]
-
-
-def test_destroy_store_rejects_wrong_resolved_name_before_mutation() -> None:
-    runtime = FakeRuntime(status(desired=False))
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
-
-    with pytest.raises(CycloError, match=VOLUME_NAME):
-        admin.destroy_store("guessed-volume-name")
-
     assert runtime.dcomp.calls == [
         ("volume", "cyclo-test", "gateway", "credentials")
     ]
-    assert runtime.images.calls == []
+    assert runtime.shutdown_calls == 1
+    assert runtime.tools.deleted_volumes == [VOLUME_NAME]
 
 
-def test_interactive_gateway_tool_attaches_container_stdin() -> None:
-    calls: list[tuple[list[str], dict[str, object]]] = []
+def test_destroy_store_rejects_guessed_name_before_mutation() -> None:
+    runtime = FakeRuntime(status(desired=False))
 
-    class Images:
-        def command(self, arguments, **options):
-            calls.append((list(arguments), options))
-            return subprocess.CompletedProcess(arguments, 0, "", "")
+    with pytest.raises(CycloError, match=VOLUME_NAME):
+        GatewayAdmin(runtime).destroy_store("guessed")  # type: ignore[arg-type]
 
-    runtime = SimpleNamespace(
-        images=Images(),
-        store=SimpleNamespace(system="123456789abc"),
-        name="cyclo-test",
-    )
-    admin = GatewayAdmin(runtime)  # type: ignore[arg-type]
-
-    admin._tool(
-        SimpleNamespace(id="sha256:" + "a" * 64),
-        ("login", "openai", "--api-key-stdin"),
-        volume=VOLUME_NAME,
-        input_data="private\n",
-        capture=False,
-        interactive=True,
-    )
-
-    arguments, options = calls[-1]
-    assert arguments[:2] == ["run", "--interactive"]
-    assert arguments[arguments.index("--mount") + 1] == (
-        f"type=volume,src={VOLUME_NAME},dst=/var/lib/cyclo-gateway"
-    )
-    assert options["input_data"] == "private\n"
+    assert runtime.shutdown_calls == 0
+    assert runtime.tools.deleted_volumes == []
 
 
-def test_gateway_administration_ignores_malformed_provider_configuration(
+def test_gateway_calls_do_not_parse_host_configuration(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = tmp_path / "host.conf"
     config.write_text("invalid host configuration\n", encoding="utf-8")
     observed = status(component())
-    dcomp = RuntimeDComp(observed)
 
-    class Images(FakeImages):
-        endpoint = None
+    class RuntimeDComp(FakeDComp):
+        executable = "/usr/bin/dcomp"
 
-        def command(self, arguments, **options):
-            selected = list(arguments)
-            result = super().command(selected, **options)
-            if "providers" in selected:
-                return subprocess.CompletedProcess(
-                    selected, 0, "openai  OpenAI API\n", ""
-                )
-            if "usage" in selected:
-                return subprocess.CompletedProcess(selected, 0, "{}\n", "")
-            return result
+        def status(self, _name: str) -> DCompStatus:
+            return observed
 
-    images = Images()
     runtime = CycloRuntime(
         StateStore(tmp_path / "state"),
         config,
-        dcomp=dcomp,  # type: ignore[arg-type]
-        images=images,  # type: ignore[arg-type]
+        dcomp=RuntimeDComp(),  # type: ignore[arg-type]
+        images=SimpleNamespace(endpoint=None),  # type: ignore[arg-type]
+        tools=FakeTools(),  # type: ignore[arg-type]
     )
-    runtime.build_gateway = lambda **_options: SimpleNamespace(  # type: ignore[method-assign]
-        id="sha256:" + "a" * 64
+    monkeypatch.setattr(
+        "cyclo.gateway_client.get_usage",
+        lambda port: {"version": 1, "port": port},
     )
-    admin = GatewayAdmin(runtime)
 
-    assert runtime.status() is observed
-    assert admin.providers() == "openai  OpenAI API"
-    assert admin.usage() == {}
-    admin.restart()
-    admin.login(("openai", "--api-key-stdin"))
-    admin.logout("openai")
-    admin.rename("work", "personal")
-    assert dcomp.calls == [
-        ("volume", runtime.name, "gateway", "credentials"),
-        ("volume", runtime.name, "gateway", "credentials"),
-        ("restart", runtime.name, "gateway"),
-        ("volume", runtime.name, "gateway", "credentials"),
-        ("restart", runtime.name, "gateway"),
-        ("volume", runtime.name, "gateway", "credentials"),
-        ("restart", runtime.name, "gateway"),
-        ("volume", runtime.name, "gateway", "credentials"),
-        ("restart", runtime.name, "gateway"),
-    ]
-
+    assert GatewayAdmin(runtime).usage() == {"version": 1, "port": GATEWAY_PORT}
     with pytest.raises(CycloError, match="expected provider"):
         runtime.host

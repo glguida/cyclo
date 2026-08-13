@@ -27,14 +27,14 @@ test("decodes only the Pi call frame and preserves every native event", async ()
     },
     { type: "done", reason: "stop", message: { usage: usage() } },
   ];
-  const adapter = createPiAdapter({
-    streamers: {
-      "openai-responses": (model, context, options) => {
-        invocation = { model, context, options };
-        return stream(events);
-      },
+  const adapter = createPiAdapter();
+  const selectedRoute = route(
+    "openai-responses",
+    (model, context, options) => {
+      invocation = { model, context, options };
+      return stream(events);
     },
-  });
+  );
   const frame = {
     context: {
       messages: [{ role: "future-role", content: "opaque" }],
@@ -57,9 +57,8 @@ test("decodes only the Pi call frame and preserves every native event", async ()
 
   const responses = [];
   for await (const response of adapter.infer(
-    route(),
+    selectedRoute,
     JSON.stringify(frame),
-    { apiKey: "gateway-key" },
     new AbortController().signal,
   )) responses.push(response);
 
@@ -95,16 +94,12 @@ test("disables native SDK retries for every supported Pi API", async () => {
 
   for (const [api, retry] of expected) {
     let invocation;
-    const adapter = createPiAdapter({
-      streamers: {
-        [api]: (_model, _context, options) => {
-          invocation = options;
-          return stream([]);
-        },
-      },
-    });
+    const adapter = createPiAdapter();
     await collect(adapter.infer(
-      route(api),
+      route(api, (_model, _context, options) => {
+        invocation = options;
+        return stream([]);
+      }),
       JSON.stringify({
         context: {},
         options: {
@@ -113,7 +108,6 @@ test("disables native SDK retries for every supported Pi API", async () => {
           transport: "websocket",
         },
       }),
-      { apiKey: "gateway-key" },
       new AbortController().signal,
     ));
 
@@ -128,8 +122,11 @@ test("returns typed Codex exhaustion immediately from Retry-After", async () => 
   let calls = 0;
   const adapter = createPiAdapter({
     now: () => now,
-    streamers: {
-      "openai-codex-responses": (_model, _context, options) => {
+  });
+
+  await assert.rejects(
+    collect(adapter.infer(
+      route("openai-codex-responses", (_model, _context, options) => {
         calls += 1;
         return terminalUsageLimit(
           options,
@@ -137,15 +134,8 @@ test("returns typed Codex exhaustion immediately from Retry-After", async () => 
           () => {},
           "You have hit your ChatGPT usage limit for private-account-name.",
         );
-      },
-    },
-  });
-
-  await assert.rejects(
-    collect(adapter.infer(
-      route("openai-codex-responses"),
+      }),
       JSON.stringify({ context: {}, options: {} }),
-      { apiKey: "gateway-key" },
       new AbortController().signal,
     )),
     (error) => error instanceof ConnectError
@@ -167,19 +157,15 @@ test("returns typed exhaustion for every native API", async () => {
     let calls = 0;
     const adapter = createPiAdapter({
       now: () => now,
-      streamers: {
-        [api]: (_model, _context, options) => {
-          calls += 1;
-          return terminalUsageLimit(options, headers);
-        },
-      },
     });
 
     await assert.rejects(
       collect(adapter.infer(
-        route(api),
+        route(api, (_model, _context, options) => {
+          calls += 1;
+          return terminalUsageLimit(options, headers);
+        }),
         JSON.stringify({ context: {}, options: {} }),
-        { apiKey: "gateway-key" },
         new AbortController().signal,
       )),
       (error) => error instanceof ConnectError
@@ -196,8 +182,11 @@ test("returns typed Codex exhaustion from a body-only reset", async () => {
   let calls = 0;
   const adapter = createPiAdapter({
     now: () => now,
-    streamers: {
-      "openai-codex-responses": (_model, _context, options) => {
+  });
+
+  await assert.rejects(
+    collect(adapter.infer(
+      route("openai-codex-responses", (_model, _context, options) => {
         calls += 1;
         return terminalUsageLimit(
           options,
@@ -205,15 +194,8 @@ test("returns typed Codex exhaustion from a body-only reset", async () => {
           () => {},
           "You have hit your ChatGPT usage limit. Try again in ~37 min.",
         );
-      },
-    },
-  });
-
-  await assert.rejects(
-    collect(adapter.infer(
-      route("openai-codex-responses"),
+      }),
       JSON.stringify({ context: {}, options: {} }),
-      { apiKey: "gateway-key" },
       new AbortController().signal,
     )),
     (error) => resourceExhaustedRetryAt(error)?.getTime() === now + 37 * 60_000,
@@ -232,19 +214,14 @@ test("never replays ambiguous native failures", async () => {
     }])],
   ]) {
     let calls = 0;
-    const adapter = createPiAdapter({
-      streamers: {
-        "openai-codex-responses": (_model, _context, options) => {
-          calls += 1;
-          return failure(options);
-        },
-      },
-    });
+    const adapter = createPiAdapter();
 
     const responses = await collect(adapter.infer(
-      route("openai-codex-responses"),
+      route("openai-codex-responses", (_model, _context, options) => {
+        calls += 1;
+        return failure(options);
+      }),
       JSON.stringify({ context: {}, options: {} }),
-      { apiKey: "gateway-key" },
       new AbortController().signal,
     ));
 
@@ -259,19 +236,14 @@ test("never replays ambiguous native failures", async () => {
 
 test("never retries Codex after native output has started", async () => {
   let calls = 0;
-  const adapter = createPiAdapter({
-    streamers: {
-      "openai-codex-responses": (_model, _context, options) => {
-        calls += 1;
-        return partialThenLimited(options);
-      },
-    },
-  });
+  const adapter = createPiAdapter();
 
   const responses = await collect(adapter.infer(
-    route("openai-codex-responses"),
+    route("openai-codex-responses", (_model, _context, options) => {
+      calls += 1;
+      return partialThenLimited(options);
+    }),
     JSON.stringify({ context: {}, options: {} }),
-    { apiKey: "gateway-key" },
     new AbortController().signal,
   ));
 
@@ -292,13 +264,10 @@ test("preserves Pi event content that contains no gateway credential", async () 
       usage: usage(),
     },
   };
-  const adapter = createPiAdapter({
-    streamers: { "openai-responses": () => stream([event]) },
-  });
+  const adapter = createPiAdapter();
   const [response] = await collect(adapter.infer(
-    route(),
+    route("openai-responses", () => stream([event])),
     JSON.stringify({ context: {}, options: {} }),
-    { apiKey: "credential" },
     new AbortController().signal,
   ));
   assert.equal(response.payload, JSON.stringify(event));
@@ -315,15 +284,20 @@ test("fails closed when a native event reflects gateway authentication material"
     },
   };
   const original = structuredClone(event);
-  const adapter = createPiAdapter({
-    streamers: { "openai-responses": () => stream([event]) },
-  });
+  const adapter = createPiAdapter();
 
   await assert.rejects(
     collect(adapter.infer(
-      route(),
+      route("openai-responses", () => stream([event]), {
+        credential: { type: "api_key", key: apiKey },
+        auth: {
+          auth: {
+            apiKey,
+            headers: { authorization: headerSecret },
+          },
+        },
+      }),
       JSON.stringify({ context: {}, options: {} }),
-      { apiKey, secretValues: [apiKey, headerSecret] },
       new AbortController().signal,
     )),
     (error) => error instanceof ConnectError
@@ -337,20 +311,18 @@ test("fails closed when a native event reflects gateway authentication material"
 test("protects an authentication-header value independently of the API key", async () => {
   const apiKey = "unreflected-api-key";
   const headerSecret = "private-auth-header-value";
-  const adapter = createPiAdapter({
-    streamers: {
-      "openai-responses": () => stream([{
-        type: "error",
-        error: { errorMessage: `upstream reflected ${headerSecret}` },
-      }]),
-    },
-  });
+  const adapter = createPiAdapter();
 
   await assert.rejects(
     collect(adapter.infer(
-      route(),
+      route("openai-responses", () => stream([{
+        type: "error",
+        error: { errorMessage: `upstream reflected ${headerSecret}` },
+      }]), {
+        credential: { type: "api_key", key: apiKey },
+        auth: { auth: { apiKey, headers: { authorization: headerSecret } } },
+      }),
       JSON.stringify({ context: {}, options: {} }),
-      { apiKey, secretValues: [apiKey, headerSecret] },
       new AbortController().signal,
     )),
     (error) => error instanceof ConnectError
@@ -361,21 +333,18 @@ test("protects an authentication-header value independently of the API key", asy
 
 test("sanitizes Connect errors thrown by a native iterator", async () => {
   const secret = "private-native-error-secret";
-  const adapter = createPiAdapter({
-    streamers: {
-      "openai-responses": () => failingStream(new ConnectError(
-        `native error reflected ${secret}`,
-        Code.Internal,
-        { "x-upstream-error": secret },
-      )),
-    },
-  });
+  const adapter = createPiAdapter();
 
   await assert.rejects(
     collect(adapter.infer(
-      route(),
+      route("openai-responses", () => failingStream(new ConnectError(
+        `native error reflected ${secret}`,
+        Code.Internal,
+        { "x-upstream-error": secret },
+      )), {
+        credential: { type: "api_key", key: secret },
+      }),
       JSON.stringify({ context: {}, options: {} }),
-      { apiKey: secret },
       new AbortController().signal,
     )),
     (error) => error instanceof ConnectError
@@ -386,12 +355,11 @@ test("sanitizes Connect errors thrown by a native iterator", async () => {
 });
 
 test("rejects malformed framing but never validates context contents", async () => {
-  const adapter = createPiAdapter({ streamers: { "openai-responses": () => stream([]) } });
+  const adapter = createPiAdapter();
   for (const payload of ["not-json", "null", "{}", '{"context":{},"options":[]}']) {
     const iterator = adapter.infer(
       route(),
       payload,
-      { apiKey: "credential" },
       new AbortController().signal,
     )[Symbol.asyncIterator]();
     await assert.rejects(
@@ -404,13 +372,10 @@ test("rejects malformed framing but never validates context contents", async () 
 test("maps cancellation and upstream failures to transport errors", async () => {
   const controller = new AbortController();
   controller.abort(new Error("private detail"));
-  const adapter = createPiAdapter({
-    streamers: { "openai-responses": () => { throw new Error("private upstream"); } },
-  });
+  const adapter = createPiAdapter();
   const iterator = adapter.infer(
-    route(),
+    route("openai-responses", () => { throw new Error("private upstream"); }),
     JSON.stringify({ context: {}, options: {} }),
-    { apiKey: "credential" },
     controller.signal,
   )[Symbol.asyncIterator]();
   await assert.rejects(
@@ -421,14 +386,50 @@ test("maps cancellation and upstream failures to transport errors", async () => 
   );
 });
 
-function route(api = "openai-responses") {
+function route(
+  api = "openai-responses",
+  streamer = () => stream([]),
+  {
+    credential = { type: "api_key", key: "gateway-key" },
+    auth = { auth: { apiKey: credential?.key } },
+  } = {},
+) {
+  const provider = api === "openai-codex-responses"
+    ? "openai-codex"
+    : api === "anthropic-messages"
+      ? "anthropic"
+      : "openai";
+  const rawModel = {
+    id: "model",
+    provider,
+    api,
+    baseUrl: "https://example.invalid/v1",
+  };
   return {
     publicModel: { id: "work/model" },
-    rawModel: {
-      id: "model",
-      provider: "openai",
-      api,
-      baseUrl: "https://example.invalid/v1",
+    provider,
+    rawModel,
+    credentialStore: {
+      async read(providerId, options = {}) {
+        assert.equal(providerId, provider);
+        options.signal?.throwIfAborted();
+        return structuredClone(credential);
+      },
+    },
+    models: {
+      streamSimple(model, context, options) {
+        const resolved = auth.auth ?? {};
+        const headers = options.transformHeaders?.(resolved.headers ?? {})
+          ?? resolved.headers;
+        const { transformHeaders: _transformHeaders, ...providerOptions } = options;
+        return streamer(model, context, {
+          ...providerOptions,
+          ...(resolved.apiKey === undefined ? {} : { apiKey: resolved.apiKey }),
+          ...(headers === undefined || Object.keys(headers).length === 0
+            ? {}
+            : { headers }),
+        });
+      },
     },
   };
 }

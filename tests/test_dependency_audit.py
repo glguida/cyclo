@@ -15,6 +15,7 @@ AuditPolicyError = AUDIT["AuditPolicyError"]
 TOOL_GLOBALS = AUDIT["audit_repository"].__globals__
 EXPECTED_PACKAGES = (
     "components/protocol/component",
+    "components/protocol/gateway",
     "components/protocol/provider",
     "components/gateway",
     "components/passthrough",

@@ -198,7 +198,7 @@ def test_global_local_mode_is_accepted_after_subcommands() -> None:
     assert _normalize_global_options(["ps", "--local"]) == ["--local", "ps"]
 
 
-def test_default_cli_realm_is_shared_and_uses_system_configuration() -> None:
+def test_default_cli_runtime_is_shared_and_uses_system_configuration() -> None:
     store = state_store(namespace())
 
     assert store.root == Path("/var/lib/cyclo")
@@ -216,7 +216,7 @@ def test_explicit_state_root_selects_local_host_configuration(
     assert store.shared is False
 
 
-def test_local_mode_selects_a_self_contained_private_xdg_realm(
+def test_local_mode_selects_a_self_contained_private_xdg_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -252,7 +252,7 @@ def test_local_mode_migrates_the_legacy_system_configuration_scope(
 
 def test_local_mode_rejects_an_environment_selected_state_root() -> None:
     with pytest.raises(CycloError, match="--local cannot be combined"):
-        state_store(namespace(local=True, state_root="/tmp/another-realm"))
+        state_store(namespace(local=True, state_root="/tmp/another-runtime"))
 
 
 def test_run_persists_intent_before_final_dcomp_apply(
@@ -375,7 +375,7 @@ def test_stop_persists_stopped_intent_before_apply(
     assert events == ["save:demo=stopped", "apply:demo=stopped"]
 
 
-def test_shutdown_removes_selected_realm_without_changing_instance_intent(
+def test_shutdown_removes_selected_runtime_without_changing_instance_intent(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -383,7 +383,7 @@ def test_shutdown_removes_selected_realm_without_changing_instance_intent(
     instance = SimpleNamespace(id="demo", intent="running")
 
     class Store(MemoryStore):
-        root = Path("/selected/realm")
+        root = Path("/selected/runtime")
 
         def locked(self, **options):
             events.append(f"lock:{options}")
@@ -404,7 +404,7 @@ def test_shutdown_removes_selected_realm_without_changing_instance_intent(
     assert events == ["lock:{'bind_host_config': False}", "shutdown"]
     assert store.load("demo").intent == "running"
     assert capsys.readouterr().out == (
-        "shut down Cyclo realm: /selected/realm\n"
+        "shut down Cyclo runtime: /selected/runtime\n"
     )
 
 
@@ -756,7 +756,10 @@ def test_doctor_checks_applied_components_when_host_configuration_is_malformed(
 
     class Runtime:
         dcomp = SimpleNamespace(
-            version=lambda: SimpleNamespace(version="0.1.0", api_version=1)
+            require_compatible=lambda: SimpleNamespace(
+                version="0.1.2",
+                api_version=1,
+            )
         )
 
         @property
@@ -778,7 +781,7 @@ def test_doctor_checks_applied_components_when_host_configuration_is_malformed(
 
     assert cmd_doctor(namespace()) == 1
     output = capsys.readouterr().out
-    assert "ok  dcomp 0.1.0 (API 1)" in output
+    assert "ok  dcomp 0.1.2 (API 1)" in output
     assert "ok  component gateway" in output
     assert "ok  component fusion" in output
     assert "no  host configuration unavailable" in output
@@ -823,7 +826,7 @@ def test_gateway_login_arguments_do_not_expand_secret_environment() -> None:
     ]
 
 
-def test_gateway_account_commands_dispatch_under_the_installation_lock(
+def test_gateway_account_commands_delegate_concurrency_to_component_interface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[str, ...]] = []
@@ -863,12 +866,8 @@ def test_gateway_account_commands_dispatch_under_the_installation_lock(
         new_account="personal",
     )) == 0
     assert calls == [
-        ("lock",),
         ("logout", "work"),
-        ("unlock",),
-        ("lock",),
         ("rename", "work", "personal"),
-        ("unlock",),
     ]
 
 

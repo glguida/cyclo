@@ -1,19 +1,13 @@
 import { Code, ConnectError } from "@connectrpc/connect";
-import { streamSimple as streamAnthropic } from "@earendil-works/pi-ai/api/anthropic-messages";
-import { streamSimple as streamCodex } from "@earendil-works/pi-ai/api/openai-codex-responses";
-import { streamSimple as streamOpenAI } from "@earendil-works/pi-ai/api/openai-responses";
 import { createResourceExhaustedError } from "@cyclo/provider/errors";
 import { decodePayload, encodePayload } from "@cyclo/provider/protocol";
 
-const DEFAULT_STREAMERS = Object.freeze({
-  "anthropic-messages": streamAnthropic,
-  "openai-codex-responses": streamCodex,
-  "openai-responses": streamOpenAI,
-});
+import { credentialSecretValues } from "./credentials.mjs";
 
 const DEFAULT_EXHAUSTION_RETRY_MS = 60_000;
 
 class GatewayResponseError extends Error {}
+export class GatewayCredentialError extends Error {}
 class GatewayResourceExhaustion extends Error {
   constructor(retryAt) {
     super("provider resource exhausted");
@@ -26,19 +20,22 @@ class GatewayResourceExhaustion extends Error {
 // schemas, arguments, or successful model output. It disables native replay
 // and enforces its credential boundary on serialized Pi events.
 export function createPiAdapter({
-  streamers = DEFAULT_STREAMERS,
   now = Date.now,
 } = {}) {
   return Object.freeze({
-    infer(route, payload, credential, signal) {
-      return dispatch(route, payload, credential, signal, streamers, now);
+    infer(route, payload, signal) {
+      return dispatch(route, payload, signal, now);
     },
   });
 }
 
-async function* dispatch(route, payload, credential, signal, streamers, now) {
-  const stream = streamers[route.rawModel.api];
-  if (typeof stream !== "function") {
+async function* dispatch(route, payload, signal, now) {
+  if (
+    !route?.models
+    || typeof route.models.streamSimple !== "function"
+    || !route.credentialStore
+    || typeof route.credentialStore.read !== "function"
+  ) {
     throw new ConnectError("model adapter is unavailable", Code.Unavailable);
   }
 
@@ -47,19 +44,35 @@ async function* dispatch(route, payload, credential, signal, streamers, now) {
   const dispatchSignal = signal
     ? AbortSignal.any([signal, localAbort.signal])
     : localAbort.signal;
-  const reflectionGuard = credentialReflectionGuard(credential);
 
   try {
     const api = route.rawModel.api;
+    let credential;
+    try {
+      credential = await route.credentialStore.read(route.provider, {
+        signal: dispatchSignal,
+      });
+    } catch (error) {
+      if (dispatchSignal.aborted) throw error;
+      throw new GatewayCredentialError("gateway credential unavailable", {
+        cause: error,
+      });
+    }
+    const reflectionGuard = credentialReflectionGuard(
+      credentialSecretValues(credential),
+    );
     let response;
     const options = gatewayOptions(
       frame.options,
-      credential.apiKey,
       dispatchSignal,
       api,
       (value) => { response = value; },
+      (headers) => {
+        reflectionGuard.add(Object.values(headers));
+        return headers;
+      },
     );
-    const native = stream(route.rawModel, frame.context, options);
+    const native = route.models.streamSimple(route.rawModel, frame.context, options);
     let emitted = false;
 
     for await (const event of native) {
@@ -87,6 +100,7 @@ async function* dispatch(route, payload, credential, signal, streamers, now) {
       };
     }
   } catch (error) {
+    if (error instanceof GatewayCredentialError) throw error;
     if (error instanceof GatewayResourceExhaustion) {
       throw createResourceExhaustedError(error.retryAt);
     }
@@ -119,15 +133,18 @@ function piCallFrame(payload) {
 // native transport/retry/timeout controls belong to the gateway process. They
 // cannot be selected through the data plane. Every other JSON option is
 // forwarded without a Cyclo allowlist.
-function gatewayOptions(options, apiKey, signal, api, onResponse) {
+function gatewayOptions(options, signal, api, onResponse, transformHeaders) {
   const {
     apiKey: _apiKey,
     signal: _signal,
     headers: _headers,
     env: _env,
+    fetch: _fetch,
+    telemetryContext: _telemetryContext,
     client: _client,
     onPayload: _onPayload,
     onResponse: _onResponse,
+    transformHeaders: _transformHeaders,
     transport: _transport,
     timeoutMs: _timeoutMs,
     websocketConnectTimeoutMs: _websocketConnectTimeoutMs,
@@ -137,10 +154,10 @@ function gatewayOptions(options, apiKey, signal, api, onResponse) {
   } = options;
   return {
     ...inference,
-    apiKey,
     signal,
     maxRetries: 0,
     onResponse,
+    transformHeaders,
     ...(api === "openai-codex-responses"
       ? { transport: "sse" }
       : {}),
@@ -230,14 +247,26 @@ function safeTokens(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-function credentialReflectionGuard(credential) {
-  const secrets = [...new Set([
-    credential.apiKey,
-    ...(Array.isArray(credential.secretValues) ? credential.secretValues : []),
-  ].filter((value) => typeof value === "string" && value))];
-  const partials = secrets.map(() => new Set());
+function credentialReflectionGuard(values) {
+  const secrets = [];
+  const partials = [];
+
+  function add(candidates) {
+    for (const candidate of candidates) {
+      if (
+        typeof candidate !== "string"
+        || !candidate
+        || secrets.includes(candidate)
+      ) continue;
+      secrets.push(candidate);
+      partials.push(new Set());
+    }
+  }
+
+  add(values);
 
   return Object.freeze({
+    add,
     check(payload) {
       const fragments = stringFragments(JSON.parse(payload));
       for (const fragment of fragments) {
