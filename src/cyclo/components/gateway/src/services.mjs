@@ -4,6 +4,7 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import { HealthStatus } from "@cyclo/component/contract";
 import { AuthenticationMethod } from "@cyclo/gateway-protocol/contract";
 
+import { createAccountTransactions } from "./account-transaction.mjs";
 import { logoutAccount, renameAccount } from "./accounts.mjs";
 import {
   aggregateUsageFile,
@@ -66,11 +67,44 @@ export async function createGatewayServices(options = {}) {
     reportDiagnostics(replacement, warn);
     catalogue = replacement;
   };
+  const transactions = createAccountTransactions({
+    authPath: paths.authPath,
+    modelsCachePath: paths.modelsCachePath,
+    replace: reloadCatalogue,
+  });
+
+  const mutationCommit = (affected, signal) => {
+    let called = false;
+    const commit = async (operation) => {
+      if (called) throw new Error("gateway account mutation committed more than once");
+      if (typeof operation !== "function") {
+        throw new TypeError("gateway account mutation must be a function");
+      }
+      called = true;
+      await transactions.commit(affected, operation, signal);
+    };
+    commit.assertCalled = () => {
+      if (!called) throw new Error("gateway account operation did not commit transactionally");
+    };
+    return commit;
+  };
 
   async function* infer(request, context = {}) {
+    const selected = await stableRoute(
+      () => catalogue.routes[request.model],
+      transactions,
+      context.signal,
+    );
+    const { route, release } = selected;
+    try {
+      yield* inferRoute(request, route, context);
+    } finally {
+      release();
+    }
+  }
+
+  async function* inferRoute(request, route, context) {
     const started = Date.now();
-    const route = catalogue.routes[request.model];
-    if (!route) throw new ConnectError("unknown model", Code.NotFound);
 
     let usage;
     let failure;
@@ -158,6 +192,8 @@ export async function createGatewayServices(options = {}) {
       login(request, context = {}) {
         return mutate(async () => {
           const authentication = loginAuthentication(request.authentication);
+          const account = request.account || request.provider;
+          const commit = mutationCommit([account], context.signal);
           const result = await loginOperation({
             provider: request.provider,
             account: request.account || undefined,
@@ -171,8 +207,9 @@ export async function createGatewayServices(options = {}) {
             announce: false,
             signal: context.signal,
             getProvider,
+            commit,
           });
-          await reloadCatalogue();
+          commit.assertCalled();
           return {
             account: result.account,
             authentication: authenticationMethod(result.credentialType),
@@ -182,22 +219,27 @@ export async function createGatewayServices(options = {}) {
 
       logout(request, context = {}) {
         return mutate(async () => {
+          const commit = mutationCommit([request.account], context.signal);
           const result = await logoutOperation(
             { account: request.account },
-            { env, output: null },
+            { env, output: null, commit },
           );
-          await reloadCatalogue();
+          commit.assertCalled();
           return { account: result.account };
         }, context.signal);
       },
 
       rename(request, context = {}) {
         return mutate(async () => {
+          const commit = mutationCommit(
+            [request.account, request.newAccount],
+            context.signal,
+          );
           const result = await renameOperation(
             { account: request.account, newAccount: request.newAccount },
-            { env, output: null },
+            { env, output: null, commit },
           );
-          await reloadCatalogue();
+          commit.assertCalled();
           return { account: result.account, newAccount: result.newAccount };
         }, context.signal);
       },
@@ -222,6 +264,16 @@ function serialExecutor() {
     tail = result.catch(() => {});
     return result;
   };
+}
+
+async function stableRoute(lookup, transactions, signal) {
+  while (true) {
+    const route = lookup();
+    if (!route) throw new ConnectError("unknown model", Code.NotFound);
+    const release = await transactions.read(route.account, signal);
+    if (lookup() === route) return { route, release };
+    release();
+  }
 }
 
 function loginAuthentication(value) {

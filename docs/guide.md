@@ -121,12 +121,14 @@ provider that also offers OAuth) without putting a key in shell history:
 cyclo gateway login openai --as openai-work --api-key-stdin
 ```
 
-When stdin is a terminal, the provider owns the complete setup dialogue. This
-also supports structured credentials such as Cloudflare account/gateway IDs,
-AWS profiles, and Google Cloud project/location settings. When stdin is piped,
-`--api-key-stdin` supplies one secret value and is intended for an ordinary
-single-key provider. Ambient credential files and environment variables must
-exist inside the gateway container, not only on the host.
+When stdin is a terminal, pi-ai supplies the provider's setup dialogue. This
+also supports structured credentials such as Cloudflare account/gateway IDs.
+When stdin is piped, `--api-key-stdin` supplies one secret value and is intended
+for an ordinary single-key provider. Cyclo does not inject host credential files
+or environment into the gateway, so the gateway removes Bedrock AWS-profile and
+credential-chain choices and Google Vertex ADC and service-account-file choices
+from pi-ai's setup menus. Bedrock bearer tokens and Google Vertex API keys remain
+available.
 
 Or read a named environment variable:
 

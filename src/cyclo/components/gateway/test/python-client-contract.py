@@ -30,7 +30,20 @@ def main() -> None:
     usage = get_usage(port)
     assert tuple(usage["by_provider"]) == (account,)
     assert tuple(usage["by_model"]) == (public_model,)
-    assert list_models(port) == {"models": []}
+    model = list_models(port)["models"][0]
+    assert model["id"] == public_model
+    assert model["displayName"] == "Generated contract model"
+    assert model["capabilities"]["inputModalities"] == [
+        "MODALITY_TEXT",
+        "MODALITY_IMAGE",
+    ]
+    assert model["capabilities"]["outputModalities"] == ["MODALITY_TEXT"]
+    assert model["capabilities"]["functionTools"] is True
+    assert model["capabilities"]["parallelToolCalls"] is True
+    assert model["capabilities"]["reasoning"] is True
+    assert model["contextWindowTokens"] == "1048576"
+    assert model["maxOutputTokens"] == "65536"
+    assert isinstance(model["inferenceFormat"], str) and model["inferenceFormat"]
 
     assert login(
         port,

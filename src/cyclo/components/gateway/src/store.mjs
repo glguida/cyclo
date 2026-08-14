@@ -154,6 +154,23 @@ export function writeJsonAtomic(path, data) {
     rmSync(temporary, { force: true });
   }
 
+  syncDirectory(directory);
+}
+
+export function removeJsonAtomic(path) {
+  const directory = dirname(path);
+  try {
+    rmSync(path);
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw new Error(`failed to remove JSON file ${path}: ${error.message}`, {
+      cause: error,
+    });
+  }
+  syncDirectory(directory);
+}
+
+function syncDirectory(directory) {
   const directoryDescriptor = openSync(
     directory,
     fsConstants.O_RDONLY | fsConstants.O_DIRECTORY,

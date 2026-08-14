@@ -22,6 +22,10 @@ import { createAuthInteraction } from "./oauth-ui.mjs";
 import { routeName } from "./route-name.mjs";
 
 const DEFAULT_AUTH_PATH = "/var/lib/cyclo-gateway/auth.json";
+const UNAVAILABLE_GATEWAY_AUTH_OPTIONS = Object.freeze({
+  "amazon-bedrock": new Set(["aws-profile", "credential-chain"]),
+  "google-vertex": new Set(["adc", "service-account"]),
+});
 
 export function login(argv, options = {}) {
   return loginAccount({
@@ -36,6 +40,8 @@ export async function loginAccount(request, options = {}) {
   const input = options.input ?? stdin;
   const output = options.output ?? stdout;
   const announce = options.announce ?? true;
+  const commit = options.commit ?? ((operation) => operation());
+  if (typeof commit !== "function") throw new TypeError("commit must be a function");
   const signal = options.signal;
   const selected = normalizeLoginRequest(request);
   const interactive = selected.interactive ?? input.isTTY;
@@ -88,6 +94,7 @@ export async function loginAccount(request, options = {}) {
     ),
     write: (message) => output.write(`${message}\n`),
     signal,
+    allowOption: (option) => gatewayAuthOptionSupported(selected.provider, option),
   });
   const interaction = seed === undefined
     ? terminalInteraction
@@ -140,31 +147,37 @@ export async function loginAccount(request, options = {}) {
   const finalCredential = await staged.read(selected.provider, { signal })
     ?? credential;
   const modelCache = await stagedModels.read(selected.provider, { signal });
-  if (modelCache) {
-    await createAccountModelsStore({
-      path: modelsCachePath,
+  await commit(async () => {
+    if (modelCache) {
+      await createAccountModelsStore({
+        path: modelsCachePath,
+        account,
+        provider: selected.provider,
+      }).write(selected.provider, modelCache, { signal });
+    } else {
+      try {
+        await deleteAccountModels({ path: modelsCachePath, account });
+      } catch {
+        // A cache for an old provider is non-authoritative and will be ignored.
+      }
+    }
+    const destination = createAccountCredentialStore({
+      path: authPath,
       account,
       provider: selected.provider,
-    }).write(selected.provider, modelCache, { signal });
-  } else {
-    try {
-      await deleteAccountModels({ path: modelsCachePath, account });
-    } catch {
-      // A cache for an old provider is non-authoritative and will be ignored.
-    }
-  }
-  const destination = createAccountCredentialStore({
-    path: authPath,
-    account,
-    provider: selected.provider,
+    });
+    await destination.modify(
+      selected.provider,
+      async () => structuredClone(finalCredential),
+      { signal },
+    );
   });
-  await destination.modify(
-    selected.provider,
-    async () => structuredClone(finalCredential),
-    { signal },
-  );
   if (announce) output.write(`stored ${finalCredential.type} credential for ${account}\n`);
   return { account, credentialType: finalCredential.type };
+}
+
+export function gatewayAuthOptionSupported(provider, option) {
+  return !UNAVAILABLE_GATEWAY_AUTH_OPTIONS[provider]?.has(option?.id);
 }
 
 function normalizeLoginRequest(value) {

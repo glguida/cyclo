@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,12 +33,14 @@ test("admin mutations serialize without blocking inference or discovery", async 
   const inferenceStarted = deferred();
   const finishInference = deferred();
   const adminStarted = deferred();
+  const commitStarted = deferred();
   const finishLogout = deferred();
+  let commitEntered = false;
   const calls = [];
   const catalogue = {
     models: [model],
     routes: Object.assign(Object.create(null), {
-      [model.id]: { publicModel: model, rawModel: {} },
+      [model.id]: { account: "work", publicModel: model, rawModel: {} },
     }),
   };
   const providers = [{
@@ -61,14 +63,19 @@ test("admin mutations serialize without blocking inference or discovery", async 
       },
     },
     audit: { async record() {} },
-    async logout(request) {
+    async logout(request, options) {
       calls.push(["logout", request.account]);
       adminStarted.resolve();
-      await finishLogout.promise;
+      await options.commit(async () => {
+        commitEntered = true;
+        commitStarted.resolve();
+        await finishLogout.promise;
+      });
       return { account: request.account };
     },
-    async rename(request) {
+    async rename(request, options) {
       calls.push(["rename", request.account, request.newAccount]);
+      await options.commit(async () => {});
       return { account: request.account, newAccount: request.newAccount };
     },
   });
@@ -92,7 +99,11 @@ test("admin mutations serialize without blocking inference or discovery", async 
   const rename = services.admin.rename({ account: "work", newAccount: "personal" });
   await Promise.resolve();
   assert.deepEqual(calls, [["logout", "work"]]);
+  assert.equal(commitEntered, false);
 
+  finishInference.resolve();
+  await inference;
+  await commitStarted.promise;
   finishLogout.resolve();
   assert.deepEqual(await administration, { account: "work" });
   assert.deepEqual(await rename, { account: "work", newAccount: "personal" });
@@ -100,9 +111,60 @@ test("admin mutations serialize without blocking inference or discovery", async 
     ["logout", "work"],
     ["rename", "work", "personal"],
   ]);
+});
 
-  finishInference.resolve();
-  await inference;
+test("inference queued during an account commit re-resolves the replaced catalogue", async () => {
+  const model = publicModel("work/gpt-test");
+  const replacementStarted = deferred();
+  const finishReplacement = deferred();
+  let backendCalled = false;
+  const services = await createGatewayServices({
+    catalogue: {
+      models: [model],
+      routes: Object.assign(Object.create(null), {
+        [model.id]: { account: "work", publicModel: model, rawModel: {} },
+      }),
+    },
+    async loadCatalogue() {
+      replacementStarted.resolve();
+      await finishReplacement.promise;
+      return { models: [], routes: Object.create(null) };
+    },
+    providers: [{
+      id: "openai",
+      name: "OpenAI",
+      auth: { apiKey: { login() {}, resolve() {} } },
+      getModels: () => [],
+      stream() {},
+      streamSimple() {},
+    }],
+    backend: {
+      async *infer() {
+        backendCalled = true;
+        yield { payload: "unexpected" };
+      },
+    },
+    audit: { async record() {} },
+    async logout(request, options) {
+      await options.commit(async () => {});
+      return { account: request.account };
+    },
+  });
+
+  const logout = services.admin.logout({ account: "work" });
+  await replacementStarted.promise;
+  const inference = collect(services.provider.infer({
+    model: model.id,
+    payload: "opaque",
+  }, { signal: new AbortController().signal }));
+  finishReplacement.resolve();
+
+  assert.deepEqual(await logout, { account: "work" });
+  await assert.rejects(
+    inference,
+    (error) => error instanceof ConnectError && error.code === Code.NotFound,
+  );
+  assert.equal(backendCalled, false);
 });
 
 test("admin login uses attached component I/O while logout and rename are simple calls", async () => {
@@ -119,14 +181,17 @@ test("admin login uses attached component I/O while logout and rename are simple
     output,
     async login(request, options) {
       calls.push(["login", request, options.input, options.output]);
+      await options.commit(async () => {});
       return { account: "work", credentialType: "api_key" };
     },
     async logout(request, options) {
       calls.push(["logout", request, options.output]);
+      await options.commit(async () => {});
       return { account: request.account };
     },
     async rename(request, options) {
       calls.push(["rename", request, options.output]);
+      await options.commit(async () => {});
       return { account: request.account, newAccount: request.newAccount };
     },
   });
@@ -203,6 +268,116 @@ test("real admin API-key login consumes one attached stdin line", async (t) => {
   const store = JSON.parse(await readFile(authPath, "utf8"));
   assert.equal(store.work.key, "attached-test-key");
   assert.equal(display.includes("attached-test-key"), false);
+});
+
+test("a hard catalogue reload failure rolls back account storage before replying", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "cyclo-gateway-admin-rollback-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const authPath = join(directory, "auth.json");
+  const modelsCachePath = join(directory, "models-cache.json");
+  const originalAuth = {
+    work: { type: "api_key", key: "private", provider: "openai" },
+    other: { type: "api_key", key: "other", provider: "anthropic" },
+  };
+  const originalModels = {
+    work: { provider: "openai", models: [], checkedAt: 1 },
+    other: { provider: "anthropic", models: [], checkedAt: 2 },
+  };
+  await writeFile(authPath, JSON.stringify(originalAuth), { mode: 0o600 });
+  await writeFile(modelsCachePath, JSON.stringify(originalModels), { mode: 0o600 });
+
+  const oldModel = publicModel("work/gpt-test");
+  const oldCatalogue = {
+    models: [oldModel],
+    routes: Object.assign(Object.create(null), {
+      [oldModel.id]: { account: "work", publicModel: oldModel, rawModel: {} },
+    }),
+  };
+  const newModel = publicModel("personal/gpt-test");
+  const newCatalogue = {
+    models: [newModel],
+    routes: Object.assign(Object.create(null), {
+      [newModel.id]: { account: "personal", publicModel: newModel, rawModel: {} },
+    }),
+  };
+  let reloads = 0;
+  const services = await createGatewayServices({
+    env: {
+      CYCLO_GATEWAY_AUTH_JSON: authPath,
+      CYCLO_GATEWAY_MODELS_CACHE_JSON: modelsCachePath,
+    },
+    catalogue: oldCatalogue,
+    loadCatalogue() {
+      reloads += 1;
+      if (reloads === 1) throw new Error("hard catalogue failure");
+      return newCatalogue;
+    },
+    providers: [{
+      id: "openai",
+      name: "OpenAI",
+      auth: { apiKey: { login() {}, resolve() {} } },
+      getModels: () => [],
+      stream() {},
+      streamSimple() {},
+    }],
+    backend: {},
+    audit: { check() {} },
+  });
+
+  await assert.rejects(
+    services.admin.rename({ account: "work", newAccount: "personal" }),
+    /hard catalogue failure/u,
+  );
+  assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), originalAuth);
+  assert.deepEqual(JSON.parse(await readFile(modelsCachePath, "utf8")), originalModels);
+  assert.deepEqual(services.provider.listModels({}).models, [oldModel]);
+
+  assert.deepEqual(
+    await services.admin.rename({ account: "work", newAccount: "personal" }),
+    { account: "work", newAccount: "personal" },
+  );
+  assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), {
+    personal: originalAuth.work,
+    other: originalAuth.other,
+  });
+  assert.deepEqual(services.provider.listModels({}).models, [newModel]);
+});
+
+test("a failed first login removes the account stores it created", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "cyclo-gateway-login-rollback-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const authPath = join(directory, "auth.json");
+  const modelsCachePath = join(directory, "models-cache.json");
+  const input = Readable.from(["attached-test-key\n"]);
+  const output = new Writable({
+    write(_chunk, _encoding, callback) { callback(); },
+  });
+  const services = await createGatewayServices({
+    env: {
+      CYCLO_GATEWAY_AUTH_JSON: authPath,
+      CYCLO_GATEWAY_MODELS_CACHE_JSON: modelsCachePath,
+    },
+    catalogue: { models: [], routes: Object.create(null) },
+    loadCatalogue() { throw new Error("hard catalogue failure"); },
+    backend: {},
+    audit: { check() {} },
+    input,
+    output,
+    login: loginAccount,
+  });
+
+  await assert.rejects(
+    services.admin.login({
+      provider: "openai",
+      account: "work",
+      authentication: AuthenticationMethod.API_KEY,
+      interactive: false,
+    }),
+    /hard catalogue failure/u,
+  );
+  await assert.rejects(stat(authPath), { code: "ENOENT" });
+  await assert.rejects(stat(modelsCachePath), { code: "ENOENT" });
+  assert.deepEqual(services.provider.listModels({}).models, []);
 });
 
 test("routes only on model and passes the opaque payload to the endpoint", async () => {

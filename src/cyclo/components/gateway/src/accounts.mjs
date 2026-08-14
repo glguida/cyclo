@@ -15,13 +15,16 @@ export async function logoutAccount(request, options = {}) {
   const account = routeName(request.account, "account name");
   const env = options.env ?? process.env;
   const output = options.output === undefined ? process.stdout : options.output;
-  await updateCredentialStore(authPath(env), (candidate) => {
-    if (!Object.hasOwn(candidate, account)) {
-      throw new Error(`account ${account} is not stored`);
-    }
-    delete candidate[account];
+  const commit = commitOperation(options);
+  await commit(async () => {
+    await updateCredentialStore(authPath(env), (candidate) => {
+      if (!Object.hasOwn(candidate, account)) {
+        throw new Error(`account ${account} is not stored`);
+      }
+      delete candidate[account];
+    });
+    await bestEffortDeleteAccountModels(modelsCachePath(env), account);
   });
-  await bestEffortDeleteAccountModels(modelsCachePath(env), account);
   output?.write(`removed stored credential for ${account}\n`);
   return { account };
 }
@@ -37,32 +40,41 @@ export async function renameAccount(request, options = {}) {
   if (source === target) throw new Error("source and target account names must differ");
   const env = options.env ?? process.env;
   const output = options.output === undefined ? process.stdout : options.output;
-  await updateCredentialStore(authPath(env), async (candidate) => {
-    if (!Object.hasOwn(candidate, source)) {
-      throw new Error(`account ${source} is not stored`);
-    }
-    if (Object.hasOwn(candidate, target)) {
-      throw new Error(`account ${target} is already stored`);
-    }
-    const credential = candidate[source];
-    if (!credential || typeof credential !== "object" || Array.isArray(credential)) {
-      throw new Error(`credential ${source} must be a JSON object`);
-    }
-    const moved = structuredClone(credential);
-    // Legacy records inferred the provider from the account key. Preserve that
-    // identity before changing the key.
-    if (moved.provider == null) moved.provider = source;
-    try {
-      await copyAccountModels({ path: modelsCachePath(env), source, target });
-    } catch {
-      // Model discovery state is disposable; it cannot block credential rename.
-    }
-    candidate[target] = moved;
-    delete candidate[source];
+  const commit = commitOperation(options);
+  await commit(async () => {
+    await updateCredentialStore(authPath(env), async (candidate) => {
+      if (!Object.hasOwn(candidate, source)) {
+        throw new Error(`account ${source} is not stored`);
+      }
+      if (Object.hasOwn(candidate, target)) {
+        throw new Error(`account ${target} is already stored`);
+      }
+      const credential = candidate[source];
+      if (!credential || typeof credential !== "object" || Array.isArray(credential)) {
+        throw new Error(`credential ${source} must be a JSON object`);
+      }
+      const moved = structuredClone(credential);
+      // Legacy records inferred the provider from the account key. Preserve that
+      // identity before changing the key.
+      if (moved.provider == null) moved.provider = source;
+      try {
+        await copyAccountModels({ path: modelsCachePath(env), source, target });
+      } catch {
+        // Model discovery state is disposable; it cannot block credential rename.
+      }
+      candidate[target] = moved;
+      delete candidate[source];
+    });
+    await bestEffortDeleteAccountModels(modelsCachePath(env), source);
   });
-  await bestEffortDeleteAccountModels(modelsCachePath(env), source);
   output?.write(`renamed stored credential ${source} to ${target}\n`);
   return { account: source, newAccount: target };
+}
+
+function commitOperation(options) {
+  const commit = options.commit ?? ((operation) => operation());
+  if (typeof commit !== "function") throw new TypeError("commit must be a function");
+  return commit;
 }
 
 function authPath(env) {

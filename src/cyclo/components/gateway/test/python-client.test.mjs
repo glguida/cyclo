@@ -8,6 +8,8 @@ import test from "node:test";
 import { HealthStatus } from "@cyclo/component/contract";
 import { closeComponentServer, listenComponentServer } from "@cyclo/component/server";
 import { AuthenticationMethod } from "@cyclo/gateway-protocol/contract";
+import { Modality } from "@cyclo/provider/contract";
+import { PI_INFERENCE_FORMAT } from "@cyclo/provider/protocol";
 
 import { createGatewayServer } from "../src/server.mjs";
 
@@ -65,7 +67,22 @@ test("the Python host client consumes the real JavaScript gateway contract", asy
     },
     provider: {
       listModels() {
-        return { models: [] };
+        return {
+          models: [{
+            id: publicModel,
+            displayName: "Generated contract model",
+            capabilities: {
+              inputModalities: [Modality.TEXT, Modality.IMAGE],
+              outputModalities: [Modality.TEXT],
+              functionTools: true,
+              parallelToolCalls: true,
+              reasoning: true,
+            },
+            contextWindowTokens: 1_048_576n,
+            maxOutputTokens: 65_536n,
+            inferenceFormat: PI_INFERENCE_FORMAT,
+          }],
+        };
       },
       async *infer() {},
     },

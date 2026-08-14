@@ -1,10 +1,23 @@
 const CONTROL = /[\u0000-\u001f\u007f]/u;
 
-export function createAuthInteraction({ ask, askSecret = ask, write = console.log, signal }) {
-  if (typeof ask !== "function" || typeof askSecret !== "function" || typeof write !== "function") {
-    throw new TypeError("authentication interaction requires ask, askSecret, and write functions");
+export function createAuthInteraction({
+  ask,
+  askSecret = ask,
+  write = console.log,
+  signal,
+  allowOption = () => true,
+}) {
+  if (
+    typeof ask !== "function"
+    || typeof askSecret !== "function"
+    || typeof write !== "function"
+    || typeof allowOption !== "function"
+  ) {
+    throw new TypeError(
+      "authentication interaction requires ask, askSecret, write, and allowOption functions",
+    );
   }
-  // Pi's public AuthInteraction accepts an optional operation signal. Provider
+  // pi-ai's public AuthInteraction accepts an optional operation signal. Provider
   // flows can also cancel an individual prompt when an out-of-band callback
   // wins, so preserve both cancellation scopes here.
   const operationSignal = signal ?? new AbortController().signal;
@@ -20,7 +33,7 @@ export function createAuthInteraction({ ask, askSecret = ask, write = console.lo
       const promptAsk = (question) => ask(question, signal);
       const promptSecret = (question) => askSecret(question, signal);
       if (prompt.type === "select") {
-        const selected = await selectAuthOption(prompt, promptAsk, write);
+        const selected = await selectAuthOption(prompt, promptAsk, write, { allowOption });
         if (selected === undefined) throw new Error("Login cancelled");
         return selected;
       }
@@ -65,13 +78,28 @@ export function createAuthInteraction({ ask, askSecret = ask, write = console.lo
   });
 }
 
-export async function selectAuthOption(prompt, ask, write = console.log) {
+export async function selectAuthOption(
+  prompt,
+  ask,
+  write = console.log,
+  { allowOption = () => true } = {},
+) {
   if (!Array.isArray(prompt?.options) || prompt.options.length === 0) {
     throw new Error("OAuth selection prompt has no options");
   }
+  const options = prompt.options.filter((option) => allowOption(option));
+  if (options.length === 0) {
+    throw new Error("authentication provider has no gateway-compatible options");
+  }
+  if (options.length !== prompt.options.length) {
+    write(
+      "Options requiring host credential files or environment are unavailable "
+      + "inside the gateway.",
+    );
+  }
   write(`\n${display(prompt.message, "selection message")}`);
   const ids = new Set();
-  for (const [index, option] of prompt.options.entries()) {
+  for (const [index, option] of options.entries()) {
     const id = display(option?.id, "selection id");
     if (ids.has(id)) throw new Error(`OAuth selection prompt repeats option ${id}`);
     ids.add(id);
@@ -81,14 +109,14 @@ export async function selectAuthOption(prompt, ask, write = console.log) {
     write(`  ${index + 1}. ${display(option?.label, "selection label")}${description}`);
   }
   while (true) {
-    const answer = String(await ask(`Enter number (1-${prompt.options.length}) [1]: `)).trim();
-    if (!answer) return prompt.options[0].id;
+    const answer = String(await ask(`Enter number (1-${options.length}) [1]: `)).trim();
+    if (!answer) return options[0].id;
     if (["q", "quit", "cancel"].includes(answer.toLowerCase())) return undefined;
     if (/^[0-9]+$/u.test(answer)) {
-      const selected = prompt.options[Number(answer) - 1];
+      const selected = options[Number(answer) - 1];
       if (selected) return selected.id;
     }
-    write(`Choose 1-${prompt.options.length}, or q to cancel.`);
+    write(`Choose 1-${options.length}, or q to cancel.`);
   }
 }
 

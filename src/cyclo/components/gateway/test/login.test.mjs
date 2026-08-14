@@ -7,8 +7,13 @@ import test from "node:test";
 
 import { createModels } from "@earendil-works/pi-ai";
 
-import { login, parseLoginArgs } from "../src/login.mjs";
+import {
+  gatewayAuthOptionSupported,
+  login,
+  parseLoginArgs,
+} from "../src/login.mjs";
 import { createAuthInteraction } from "../src/oauth-ui.mjs";
+import { getPiProvider } from "../src/pi-registry.mjs";
 
 test("native API-key login persists Pi's credential without displaying it", async () => {
   const directory = await mkdtemp(join(tmpdir(), "cyclo-gateway-login-"));
@@ -113,6 +118,92 @@ test("the interaction supports Pi text, secret, selection, and manual-code promp
   }), "two");
   assert.equal(asked.length, 3);
   assert.equal(secrets.length, 1);
+});
+
+test("container-only login hides host ambient credential choices", async () => {
+  assert.equal(
+    gatewayAuthOptionSupported("amazon-bedrock", { id: "bearer-token" }),
+    true,
+  );
+  assert.equal(
+    gatewayAuthOptionSupported("amazon-bedrock", { id: "aws-profile" }),
+    false,
+  );
+  assert.equal(
+    gatewayAuthOptionSupported("amazon-bedrock", { id: "credential-chain" }),
+    false,
+  );
+  assert.equal(
+    gatewayAuthOptionSupported("google-vertex", { id: "api-key" }),
+    true,
+  );
+  assert.equal(
+    gatewayAuthOptionSupported("google-vertex", { id: "adc" }),
+    false,
+  );
+  assert.equal(
+    gatewayAuthOptionSupported("google-vertex", { id: "service-account" }),
+    false,
+  );
+
+  const displayed = [];
+  const interaction = createAuthInteraction({
+    async ask() { return ""; },
+    write(message) { displayed.push(message); },
+    allowOption: (option) => gatewayAuthOptionSupported("google-vertex", option),
+  });
+  assert.equal(await interaction.prompt({
+    type: "select",
+    message: "Select Vertex authentication",
+    options: [
+      { id: "api-key", label: "API key" },
+      { id: "adc", label: "Application Default Credentials" },
+      { id: "service-account", label: "Service account file" },
+    ],
+  }), "api-key");
+  assert.match(displayed.join("\n"), /unavailable inside the gateway/u);
+  assert.doesNotMatch(displayed.join("\n"), /Application Default|Service account/u);
+});
+
+test("gateway login filters the pinned provider choices before displaying them", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "cyclo-gateway-login-policy-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const cases = [
+    ["amazon-bedrock", ["bearer-token"], /Bearer token/u, /AWS profile|credential chain/u],
+    ["google-vertex", ["api-key"], /Google Cloud API key/u, /Default Credentials|Service account/u],
+  ];
+  for (const [providerId, expected, visible, hidden] of cases) {
+    const provider = getPiProvider(providerId);
+    const stopped = new Error("prompt captured");
+    let prompt;
+    await assert.rejects(provider.auth.apiKey.login({
+      signal: new AbortController().signal,
+      async prompt(value) {
+        prompt = value;
+        throw stopped;
+      },
+      notify() {},
+    }), (error) => error === stopped);
+    assert.equal(prompt.type, "select");
+    assert.deepEqual(
+      prompt.options
+        .filter((option) => gatewayAuthOptionSupported(providerId, option))
+        .map(({ id }) => id),
+      expected,
+    );
+
+    const input = new PassThrough();
+    input.end("q\n");
+    const output = captureStream();
+    await assert.rejects(login([providerId], {
+      env: { CYCLO_GATEWAY_AUTH_JSON: join(directory, `${providerId}.json`) },
+      input,
+      output,
+      interactive: true,
+    }), /Login cancelled/u);
+    assert.match(output.text(), visible);
+    assert.doesNotMatch(output.text(), hidden);
+  }
 });
 
 test("native OAuth login receives every notification channel and its signal", async () => {

@@ -695,6 +695,10 @@ concrete provider and MUST NOT overwrite an existing target account. Logout
 removes only Cyclo's local credential and MUST NOT claim to revoke a
 provider-side token or session. Failed validation or mutation MUST leave the
 prior credential document unchanged.
+If the replacement catalogue cannot be built after an account mutation is
+written, the gateway MUST restore the affected credential and model-cache
+entries before returning failure; the prior in-process catalogue remains
+active.
 
 ### 10.4 Login standard I/O
 
@@ -715,6 +719,11 @@ configuration fields in addition to hidden secret input.
 An unspecified Login authentication method MUST select OAuth when the provider
 offers it and otherwise select its native API-key or ambient-credential method.
 The Login response MUST report the concrete method selected.
+Authentication choices that depend on host files or environment not exposed to
+the gateway MUST NOT be offered. The default gateway therefore omits Bedrock
+AWS-profile and credential-chain choices and Google Vertex ADC and
+service-account-file choices while retaining their self-contained key/token
+methods.
 Logout and Rename are unary Admin calls and MUST NOT require a standard-I/O
 attachment. Cyclo MUST hold the selected runtime's operation lock from endpoint
 resolution through the Admin response so a concurrent Cyclo lifecycle command

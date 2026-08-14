@@ -64,14 +64,16 @@ eligible for publication; there is no Cyclo API allowlist. Pi image generation
 uses a different request/result contract and is not part of Cyclo's streaming
 Provider ABI.
 
-Login selects OAuth when the Pi provider offers it and otherwise enters the
+Login selects OAuth when the pi-ai provider offers it and otherwise enters the
 provider's native API-key or ambient-credential flow. `--api-key-stdin` and
 `--api-key-env` explicitly select API-key login for a provider that also offers
 OAuth. In a terminal, the native flow can ask for structured fields such as a
-Cloudflare account/gateway, an AWS profile, or Google Cloud project and
-credential path. Piped stdin and `--api-key-env` provide one secret value and
-are suitable for ordinary single-key providers. Ambient credential files and
-environment variables must be visible inside the gateway container.
+Cloudflare account/gateway. Piped stdin and `--api-key-env` provide one secret
+value and are suitable for ordinary single-key providers. Cyclo does not inject
+host credential files or environment into the gateway, so Bedrock AWS-profile
+and credential-chain choices and Google Vertex ADC and service-account-file
+choices are omitted. Bedrock bearer tokens and Google Vertex API keys remain
+available.
 OAuth URLs and device codes are printed through the attached terminal. A
 provider flow whose only completion path is a loopback browser callback inside
 the container is not supported; choose its manual-code or device-code option
@@ -81,8 +83,11 @@ Admin Login, Logout, and Rename are serialized with each other. They do not
 block Provider inference, model listing, Discovery, or Usage while a user is
 answering login prompts. Read paths use the current immutable catalogue
 snapshot; a successful Admin operation builds and swaps in its replacement
-before replying. Login uses the component's standard input and output through
-a temporary DComp attachment.
+before replying. The gateway coordinates account persistence with snapshot
+replacement: inference for affected accounts drains before commit, and a hard
+catalogue reload failure restores the affected credential and model-cache
+entries before the RPC fails. Login uses the component's standard input and
+output through a temporary DComp attachment.
 
 Models using the Pi inference format must publish positive context-window and
 output-token limits. The gateway excludes an unusable model without hiding
