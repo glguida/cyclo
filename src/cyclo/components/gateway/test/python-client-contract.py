@@ -9,6 +9,7 @@ from cyclo.gateway_client import (
     logout,
     rename,
 )
+from cyclo.provider_client import list_models
 
 
 def main() -> None:
@@ -29,6 +30,7 @@ def main() -> None:
     usage = get_usage(port)
     assert tuple(usage["by_provider"]) == (account,)
     assert tuple(usage["by_model"]) == (public_model,)
+    assert list_models(port) == {"models": []}
 
     assert login(
         port,

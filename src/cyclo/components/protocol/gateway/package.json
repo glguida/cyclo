@@ -16,7 +16,8 @@
     "./schema.json": "./gen/schema.json"
   },
   "scripts": {
-    "generate": "buf lint && buf generate && buf build --as-file-descriptor-set --exclude-source-info -o gen/schema.json",
+    "generate": "buf lint && buf generate && npm run generate:python && buf build --as-file-descriptor-set --exclude-source-info -o gen/schema.json",
+    "generate:python": "buf generate --template buf.gen.python.yaml && sed -i 's/[[:space:]]*$//' ../../../../cyclo/gateway/v1/gateway_connect.py",
     "prepack": "npm run generate",
     "test": "npm run generate && node --test"
   },

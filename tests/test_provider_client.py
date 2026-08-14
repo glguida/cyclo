@@ -1,63 +1,78 @@
 from __future__ import annotations
 
-import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from typing import Any
 
-from cyclo.provider_client import list_models
+import pytest
+from connectrpc.code import Code
+from connectrpc.errors import ConnectError
 
-
-class Handler(BaseHTTPRequestHandler):
-    def do_POST(self) -> None:
-        assert self.path == "/cyclo.provider.v1.Provider/ListModels"
-        length = int(self.headers["Content-Length"])
-        assert self.rfile.read(length) == b"{}"
-        body = json.dumps({"models": [{"id": "example/model"}]}).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, _format: str, *_args: object) -> None:
-        pass
+import cyclo.provider_client as provider_client
+from cyclo.errors import CycloError
+from cyclo.provider.v1.provider_pb import (
+    ListModelsRequest,
+    ListModelsResponse,
+    Model,
+)
 
 
-def test_lists_models_through_transparent_connect_transport() -> None:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        assert list_models(server.server_port) == {
-            "models": [{"id": "example/model"}]
-        }
-    finally:
-        server.shutdown()
-        thread.join()
-        server.server_close()
+class StubProviderClient:
+    response = ListModelsResponse()
+    calls: list[tuple[str, dict[str, object], ListModelsRequest]] = []
+
+    def __init__(self, address: str, **options: object) -> None:
+        self.address = address
+        self.options = options
+
+    def list_models(self, request: ListModelsRequest) -> ListModelsResponse:
+        type(self).calls.append((self.address, self.options, request))
+        return type(self).response
+
+
+@pytest.fixture(autouse=True)
+def generated_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    StubProviderClient.calls = []
+    monkeypatch.setattr(provider_client, "ProviderClientSync", StubProviderClient)
+
+
+def test_lists_models_with_generated_provider_client() -> None:
+    StubProviderClient.response = ListModelsResponse(
+        models=[Model(id="example/model")]
+    )
+
+    assert provider_client.list_models(1234) == {
+        "models": [{"id": "example/model"}]
+    }
+    address, options, request = StubProviderClient.calls[0]
+    assert address == "http://127.0.0.1:1234"
+    assert options == {
+        "timeout_ms": 10_000,
+        "read_max_bytes": 16 * 1024 * 1024,
+    }
+    assert isinstance(request, ListModelsRequest)
 
 
 def test_empty_proto_catalogue_is_normalized() -> None:
-    original = Handler.do_POST
+    StubProviderClient.response = ListModelsResponse()
 
-    def empty(self) -> None:
-        length = int(self.headers["Content-Length"])
-        self.rfile.read(length)
-        body = b"{}"
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    assert provider_client.list_models(1234) == {"models": []}
 
-    Handler.do_POST = empty
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        assert list_models(server.server_port) == {"models": []}
-    finally:
-        Handler.do_POST = original
-        server.shutdown()
-        thread.join()
-        server.server_close()
+
+def test_translates_generated_client_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(
+        _self: StubProviderClient,
+        _request: ListModelsRequest,
+    ) -> ListModelsResponse:
+        raise ConnectError(Code.UNAVAILABLE, "connection refused")
+
+    monkeypatch.setattr(StubProviderClient, "list_models", fail)
+    with pytest.raises(
+        CycloError,
+        match=r"provider RPC failed \(unavailable\): connection refused",
+    ):
+        provider_client.list_models(1234)
+
+
+@pytest.mark.parametrize("port", [0, 65536, True, "1234"])
+def test_rejects_invalid_provider_ports(port: Any) -> None:
+    with pytest.raises(CycloError, match="port must be between 1 and 65535"):
+        provider_client.list_models(port)

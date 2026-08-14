@@ -78,6 +78,11 @@ DComp exposes the selected upstream as
 `DCOMP_LINK_UPSTREAM=dns:///provider:50051`. The interface package knows
 nothing about Docker credentials, routing policy, or lifecycle.
 
+`npm run generate` produces both JavaScript bindings under `gen/` and the
+checked-in Python message and synchronous Connect client bindings under
+`src/cyclo/provider/v1/`. The Python generators and their BSR revisions are
+pinned in `buf.gen.python.yaml`.
+
 ```sh
 npm ci
 npm test

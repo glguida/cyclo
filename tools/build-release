@@ -121,6 +121,8 @@ git archive --format=tar HEAD | tar -xf - -C "$source_tree"
 printf '%s\n' '==> source tests'
 (
     cd "$source_tree"
+    CYCLO_TEST_PYTHON=$venv/bin/python
+    export CYCLO_TEST_PYTHON
     for package in components/protocol/component components/protocol/gateway components/protocol/provider components/gateway components/passthrough components/pooler components/openai components/team/pi; do
         npm ci --ignore-scripts --prefix "src/cyclo/$package"
     done

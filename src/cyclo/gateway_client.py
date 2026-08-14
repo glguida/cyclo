@@ -1,47 +1,55 @@
 from __future__ import annotations
 
-from typing import Callable, Mapping
+from collections.abc import Callable, Mapping
+from typing import TypeVar
 
-from .dcomp_system import (
-    GATEWAY_ADMIN_SERVICE,
-    GATEWAY_DISCOVERY_SERVICE,
-    GATEWAY_USAGE_SERVICE,
-)
+from connectrpc.errors import ConnectError
+
 from .errors import CycloError
+from .gateway.v1.gateway_connect import (
+    AdminClientSync,
+    DiscoveryClientSync,
+    UsageClientSync,
+)
+from .gateway.v1.gateway_pb import (
+    AuthenticationMethod,
+    GetUsageRequest,
+    ListProvidersRequest,
+    LoginRequest,
+    LogoutRequest,
+    RenameRequest,
+    UsageCounters,
+)
 from .model_ids import is_provider_prefix, split_public_model_id
-from .provider_client import unary
 
 
 _AUTHENTICATION = {
-    "auto": "AUTHENTICATION_METHOD_UNSPECIFIED",
-    "oauth": "AUTHENTICATION_METHOD_OAUTH",
-    "api_key": "AUTHENTICATION_METHOD_API_KEY",
+    "auto": AuthenticationMethod.UNSPECIFIED,
+    "oauth": AuthenticationMethod.OAUTH,
+    "api_key": AuthenticationMethod.API_KEY,
 }
-_COUNTER_FIELDS = (
-    "requests",
-    "latency_ms",
-    "input_tokens",
-    "output_tokens",
-    "total_tokens",
-    "cached_input_tokens",
-    "reasoning_tokens",
-)
+_MAX_RPC_BYTES = 16 * 1024 * 1024
+_RPC_TIMEOUT_MS = 10_000
+_Response = TypeVar("_Response")
 
 
 def list_login_providers(port: int) -> tuple[dict[str, object], ...]:
-    document = _gateway_unary(port, GATEWAY_DISCOVERY_SERVICE, "ListProviders")
-    raw = document.get("providers", [])
-    if not isinstance(raw, list):
-        raise CycloError("invalid gateway discovery response: providers must be an array")
+    client = DiscoveryClientSync(
+        _address(port),
+        timeout_ms=_RPC_TIMEOUT_MS,
+        read_max_bytes=_MAX_RPC_BYTES,
+    )
+    response = _gateway_call(
+        lambda: client.list_providers(ListProvidersRequest())
+    )
     providers = []
-    for index, item in enumerate(raw):
+    for index, item in enumerate(response.providers):
         source = f"gateway discovery providers[{index}]"
-        value = _object(item, source)
         provider = {
-            "id": _provider_prefix(value.get("id"), f"{source}.id"),
-            "description": _text(value.get("description"), f"{source}.description"),
-            "oauth": _boolean(value.get("oauth", False), f"{source}.oauth"),
-            "api_key": _boolean(value.get("apiKey", False), f"{source}.apiKey"),
+            "id": _provider_prefix(item.id, f"{source}.id"),
+            "description": _text(item.description, f"{source}.description"),
+            "oauth": item.oauth,
+            "api_key": item.api_key,
         }
         if not provider["oauth"] and not provider["api_key"]:
             raise CycloError(
@@ -52,21 +60,25 @@ def list_login_providers(port: int) -> tuple[dict[str, object], ...]:
 
 
 def get_usage(port: int) -> dict[str, object]:
-    document = _gateway_unary(port, GATEWAY_USAGE_SERVICE, "GetUsage")
-    version = document.get("version", 0)
-    if type(version) is not int or version <= 0:
+    client = UsageClientSync(
+        _address(port),
+        timeout_ms=_RPC_TIMEOUT_MS,
+        read_max_bytes=_MAX_RPC_BYTES,
+    )
+    response = _gateway_call(lambda: client.get_usage(GetUsageRequest()))
+    if response.version <= 0:
         raise CycloError("invalid gateway usage response: version must be positive")
     return {
-        "version": version,
-        "totals": _counters(document.get("totals", {}), "gateway usage totals"),
+        "version": response.version,
+        "totals": _counters(response.totals),
         "by_provider": _counter_map(
-            document.get("byProvider", {}),
-            "gateway usage byProvider",
+            response.by_provider,
+            "gateway usage by_provider",
             _provider_prefix,
         ),
         "by_model": _counter_map(
-            document.get("byModel", {}),
-            "gateway usage byModel",
+            response.by_model,
+            "gateway usage by_model",
             _public_model_id,
         ),
     }
@@ -83,27 +95,23 @@ def login(
     selected = _AUTHENTICATION.get(authentication)
     if selected is None:
         raise CycloError("gateway login authentication must be auto, oauth, or api_key")
-    request = {
-        "provider": _provider_prefix(provider, "gateway login provider"),
-        "authentication": selected,
-        "interactive": _boolean(interactive, "gateway login interactive"),
-    }
-    if account:
-        request["account"] = _provider_prefix(account, "gateway login account")
-    response = _gateway_unary(
-        port,
-        GATEWAY_ADMIN_SERVICE,
-        "Login",
-        request,
-        timeout=None,
+    request = LoginRequest(
+        provider=_provider_prefix(provider, "gateway login provider"),
+        account=(
+            _provider_prefix(account, "gateway login account") if account else ""
+        ),
+        authentication=selected,
+        interactive=_boolean(interactive, "gateway login interactive"),
     )
+    client = AdminClientSync(_address(port), read_max_bytes=_MAX_RPC_BYTES)
+    response = _gateway_call(lambda: client.login(request))
     return {
         "account": _provider_prefix(
-            response.get("account"),
+            response.account,
             "gateway login response account",
         ),
         "authentication": _authentication(
-            response.get("authentication"),
+            response.authentication,
             "gateway login response authentication",
         ),
     }
@@ -111,14 +119,16 @@ def login(
 
 def logout(port: int, account: str) -> str:
     requested = _provider_prefix(account, "gateway logout account")
-    response = _gateway_unary(
-        port,
-        GATEWAY_ADMIN_SERVICE,
-        "Logout",
-        {"account": requested},
+    client = AdminClientSync(
+        _address(port),
+        timeout_ms=_RPC_TIMEOUT_MS,
+        read_max_bytes=_MAX_RPC_BYTES,
+    )
+    response = _gateway_call(
+        lambda: client.logout(LogoutRequest(account=requested))
     )
     returned = _provider_prefix(
-        response.get("account"),
+        response.account,
         "gateway logout response account",
     )
     if returned != requested:
@@ -129,18 +139,20 @@ def logout(port: int, account: str) -> str:
 def rename(port: int, account: str, new_account: str) -> tuple[str, str]:
     source = _provider_prefix(account, "gateway rename account")
     target = _provider_prefix(new_account, "gateway rename new account")
-    response = _gateway_unary(
-        port,
-        GATEWAY_ADMIN_SERVICE,
-        "Rename",
-        {"account": source, "newAccount": target},
+    client = AdminClientSync(
+        _address(port),
+        timeout_ms=_RPC_TIMEOUT_MS,
+        read_max_bytes=_MAX_RPC_BYTES,
+    )
+    response = _gateway_call(
+        lambda: client.rename(RenameRequest(account=source, new_account=target))
     )
     returned_source = _provider_prefix(
-        response.get("account"),
+        response.account,
         "gateway rename response account",
     )
     returned_target = _provider_prefix(
-        response.get("newAccount"),
+        response.new_account,
         "gateway rename response new account",
     )
     if (returned_source, returned_target) != (source, target):
@@ -148,29 +160,20 @@ def rename(port: int, account: str, new_account: str) -> tuple[str, str]:
     return returned_source, returned_target
 
 
-def _gateway_unary(
-    port: int,
-    service: str,
-    method: str,
-    request: Mapping[str, object] | None = None,
-    *,
-    timeout: float | None = 10.0,
-) -> dict[str, object]:
-    return unary(
-        "127.0.0.1",
-        port,
-        service,
-        method,
-        request,
-        timeout=timeout,
-        boundary="gateway",
-    )
+def _address(port: int) -> str:
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise CycloError("gateway RPC port must be between 1 and 65535")
+    return f"http://127.0.0.1:{port}"
 
 
-def _object(value: object, source: str) -> Mapping[str, object]:
-    if not isinstance(value, dict):
-        raise CycloError(f"invalid {source}: expected an object")
-    return value
+def _gateway_call(call: Callable[[], _Response]) -> _Response:
+    try:
+        return call()
+    except ConnectError as exc:
+        detail = f": {exc.message}" if exc.message else ""
+        raise CycloError(
+            f"gateway RPC failed ({exc.code.name.lower()}){detail}"
+        ) from exc
 
 
 def _provider_prefix(value: object, source: str) -> str:
@@ -203,60 +206,37 @@ def _boolean(value: object, source: str) -> bool:
     return value
 
 
-def _authentication(value: object, source: str) -> str:
-    if value == _AUTHENTICATION["oauth"]:
+def _authentication(value: AuthenticationMethod, source: str) -> str:
+    if value is AuthenticationMethod.OAUTH:
         return "oauth"
-    if value == _AUTHENTICATION["api_key"]:
+    if value is AuthenticationMethod.API_KEY:
         return "api_key"
     raise CycloError(f"invalid {source}: unsupported authentication method")
 
 
-def _counter(value: object, source: str) -> int:
-    if isinstance(value, str) and value.isascii() and value.isdigit():
-        result = int(value)
-    elif type(value) is int:
-        result = value
-    else:
-        raise CycloError(f"invalid {source}: expected an unsigned integer")
-    if result < 0 or result > 2**64 - 1:
-        raise CycloError(f"invalid {source}: unsigned integer is out of range")
-    return result
-
-
-def _counters(value: object, source: str) -> dict[str, object]:
-    raw = _object(value, source)
-    outcomes_raw = _object(raw.get("outcomes", {}), f"{source}.outcomes")
-    outcomes = {
-        _text(name, f"{source}.outcomes key"): _counter(
-            count,
-            f"{source}.outcomes[{name!r}]",
-        )
-        for name, count in outcomes_raw.items()
-    }
+def _counters(value: UsageCounters | None) -> dict[str, object]:
+    counters = value if value is not None else UsageCounters()
     return {
-        **{
-            field: _counter(
-                raw.get(_camel(field), "0"),
-                f"{source}.{_camel(field)}",
-            )
-            for field in _COUNTER_FIELDS
+        "requests": counters.requests,
+        "latency_ms": counters.latency_ms,
+        "input_tokens": counters.input_tokens,
+        "output_tokens": counters.output_tokens,
+        "total_tokens": counters.total_tokens,
+        "cached_input_tokens": counters.cached_input_tokens,
+        "reasoning_tokens": counters.reasoning_tokens,
+        "outcomes": {
+            _text(name, "gateway usage outcome"): count
+            for name, count in counters.outcomes.items()
         },
-        "outcomes": outcomes,
     }
 
 
 def _counter_map(
-    value: object,
+    value: Mapping[str, UsageCounters],
     source: str,
     key: Callable[[object, str], str],
 ) -> dict[str, object]:
-    raw = _object(value, source)
     return {
-        key(name, f"{source} key"): _counters(counters, f"{source}[{name!r}]")
-        for name, counters in raw.items()
+        key(name, f"{source} key"): _counters(counters)
+        for name, counters in value.items()
     }
-
-
-def _camel(value: str) -> str:
-    head, *tail = value.split("_")
-    return head + "".join(part.capitalize() for part in tail)
