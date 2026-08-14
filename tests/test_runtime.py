@@ -194,54 +194,6 @@ def test_empty_host_compiles_gateway_with_private_store_and_host_catalogue(
     assert gateway.egress
 
 
-def test_gateway_only_runtime_does_not_parse_malformed_host_configuration(
-    tmp_path: Path,
-) -> None:
-    config = tmp_path / "host.conf"
-    config.write_text("this is not a provider declaration\n", encoding="utf-8")
-    observed = status(component_status("gateway"))
-    dcomp = AppliedDComp(observed)
-    selected = CycloRuntime(
-        StateStore(tmp_path / "state"),
-        config,
-        dcomp=dcomp,  # type: ignore[arg-type]
-        images=NoImages(),  # type: ignore[arg-type]
-    )
-    selected.build_gateway = (  # type: ignore[method-assign]
-        lambda **_options: image("a")
-    )
-
-    assert selected.status() is observed
-    assert selected.apply_gateway().status is observed
-    assert dcomp.calls == ["status", "check", "up", "status"]
-
-    with pytest.raises(CycloError, match="expected provider"):
-        selected.host
-
-
-def test_apply_delegates_pending_operation_recovery_to_dcomp_up(
-    tmp_path: Path,
-) -> None:
-    observed = status(
-        component_status("gateway", status="created", health="none"),
-        operation="apply",
-        phase="start",
-    )
-    dcomp = AppliedDComp(observed)
-    selected = CycloRuntime(
-        StateStore(tmp_path / "state"),
-        tmp_path / "host.conf",
-        dcomp=dcomp,  # type: ignore[arg-type]
-        images=NoImages(),  # type: ignore[arg-type]
-    )
-    selected.build_gateway = (  # type: ignore[method-assign]
-        lambda **_options: image("a")
-    )
-
-    assert selected.apply_gateway().status is observed
-    assert dcomp.calls == ["check", "up", "status"]
-
-
 def test_shutdown_delegates_runtime_name_and_verifies_complete_absence(
     tmp_path: Path,
 ) -> None:

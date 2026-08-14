@@ -133,10 +133,11 @@ docker build -f gateway/Dockerfile -t cyclo-gateway-component .
 
 Cyclo does not launch a second copy of this image for administration. It calls
 Discovery and Usage on the running component, calls Logout and Rename as unary
-Admin RPCs, and combines Admin.Login with `dcomp attach` so the login code uses
-the running component's fd 0/1/2. The attachment exists only for the RPC
-lifetime. Logout is local removal and does not attempt provider-side token
-revocation.
+Admin RPCs while holding Cyclo's runtime operation lock, and combines
+Admin.Login with `dcomp attach` so the login code uses the running component's
+fd 0/1/2. The lock excludes concurrent Cyclo lifecycle work; the attachment
+keeps the selected login generation stable for the RPC lifetime. Logout is local
+removal and does not attempt provider-side token revocation.
 
 The dynamic gateway publication is loopback-only, but the gateway protocol has
 no per-request authentication. Host processes able to reach that port are

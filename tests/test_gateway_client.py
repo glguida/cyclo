@@ -172,10 +172,40 @@ def test_admin_operations_are_typed_unary_calls() -> None:
     ]
 
 
+def test_accepts_provider_and_public_model_id_contract_boundaries() -> None:
+    discovery_path = "/cyclo.gateway.v1.Discovery/ListProviders"
+    usage_path = "/cyclo.gateway.v1.Usage/GetUsage"
+    account = f"{'a' * 63}-"
+    public_model = f"{account}/{'m' * 1024}"
+    with gateway_server(
+        {
+            discovery_path: {
+                "providers": [
+                    {
+                        "id": "work-",
+                        "description": "d" * 1025,
+                        "apiKey": True,
+                    }
+                ]
+            },
+            usage_path: {
+                "version": 1,
+                "byProvider": {account: {"requests": "1"}},
+                "byModel": {public_model: {"requests": "1"}},
+            },
+        }
+    ) as server:
+        assert list_login_providers(server.server_port)[0]["id"] == "work-"
+        usage = get_usage(server.server_port)
+
+    assert tuple(usage["by_provider"]) == (account,)
+    assert tuple(usage["by_model"]) == (public_model,)
+
+
 def test_rejects_malformed_gateway_response() -> None:
     path = "/cyclo.gateway.v1.Discovery/ListProviders"
     with gateway_server(
         {path: {"providers": [{"id": "UPPER", "description": "bad"}]}}
     ) as server:
-        with pytest.raises(CycloError, match="component-safe name"):
+        with pytest.raises(CycloError, match="provider/account prefix"):
             list_login_providers(server.server_port)

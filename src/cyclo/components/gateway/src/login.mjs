@@ -23,17 +23,25 @@ import { routeName } from "./route-name.mjs";
 
 const DEFAULT_AUTH_PATH = "/var/lib/cyclo-gateway/auth.json";
 
-export async function login(argv, options = {}) {
+export function login(argv, options = {}) {
+  return loginAccount({
+    ...parseLoginArgs(argv),
+    authentication: options.authentication,
+    interactive: options.interactive,
+  }, options);
+}
+
+export async function loginAccount(request, options = {}) {
   const env = options.env ?? process.env;
   const input = options.input ?? stdin;
   const output = options.output ?? stdout;
   const announce = options.announce ?? true;
   const signal = options.signal;
-  const interactive = options.interactive ?? input.isTTY;
-  const parsed = parseLoginArgs(argv);
-  const account = parsed.account ?? parsed.provider;
-  const hasApiKeySource = parsed.apiKeyEnv !== undefined || parsed.apiKeyStdin;
-  const requestedAuthentication = loginAuthentication(options.authentication);
+  const selected = normalizeLoginRequest(request);
+  const interactive = selected.interactive ?? input.isTTY;
+  const account = selected.account ?? selected.provider;
+  const hasApiKeySource = selected.apiKeyEnv !== undefined || selected.apiKeyStdin;
+  const requestedAuthentication = selected.authentication;
   if (hasApiKeySource && requestedAuthentication === "oauth") {
     throw new Error("API-key input cannot be used for OAuth login");
   }
@@ -44,7 +52,7 @@ export async function login(argv, options = {}) {
     ?? join(dirname(authPath), "models-cache.json");
   const runtime = createAccountRuntime({
     account,
-    provider: parsed.provider,
+    provider: selected.provider,
     authPath,
     modelsCachePath,
     credentialStore: staged,
@@ -60,10 +68,10 @@ export async function login(argv, options = {}) {
     ? runtime.provider.auth.oauth
     : runtime.provider.auth.apiKey;
   if (!authMethod || (authentication === "oauth" && typeof authMethod.login !== "function")) {
-    throw new Error(`provider ${parsed.provider} does not support ${authentication} login`);
+    throw new Error(`provider ${selected.provider} does not support ${authentication} login`);
   }
   const seed = hasApiKeySource
-    ? await apiKeySeed(parsed, { env, input, interactive, signal })
+    ? await apiKeySeed(selected, { env, input, interactive, signal })
     : undefined;
   const terminalInteraction = createAuthInteraction({
     ask: (question, promptSignal) => visibleQuestion(
@@ -83,61 +91,61 @@ export async function login(argv, options = {}) {
   });
   const interaction = seed === undefined
     ? terminalInteraction
-    : seededApiKeyInteraction(terminalInteraction, seed, parsed.provider);
+    : seededApiKeyInteraction(terminalInteraction, seed, selected.provider);
   let credential;
   if (authentication === "api_key" && typeof authMethod.login !== "function") {
     if (seed !== undefined) {
       throw new Error(
-        `provider ${parsed.provider} uses ambient authentication and does not accept an entered key`,
+        `provider ${selected.provider} uses ambient authentication and does not accept an entered key`,
       );
     }
-    const configured = await runtime.models.checkAuth(parsed.provider, { signal });
+    const configured = await runtime.models.checkAuth(selected.provider, { signal });
     if (!configured) {
       throw new Error(
-        `provider ${parsed.provider} ambient authentication is not configured in the gateway`,
+        `provider ${selected.provider} ambient authentication is not configured in the gateway`,
       );
     }
     credential = { type: "api_key" };
     await staged.modify(
-      parsed.provider,
+      selected.provider,
       async () => credential,
       { signal },
     );
   } else {
     credential = await runtime.models.login(
-      parsed.provider,
+      selected.provider,
       authentication,
       interaction,
     );
   }
   const refreshed = await runtime.models.refresh({
-    providers: [parsed.provider],
+    providers: [selected.provider],
     force: true,
     signal,
   });
   if (refreshed.aborted) signal?.throwIfAborted();
-  const refreshError = refreshed.errors.get(parsed.provider);
+  const refreshError = refreshed.errors.get(selected.provider);
   if (refreshError) {
-    throw new Error(`provider ${parsed.provider} model discovery failed`, {
+    throw new Error(`provider ${selected.provider} model discovery failed`, {
       cause: refreshError,
     });
   }
-  const available = await runtime.models.getAvailable(parsed.provider, { signal });
+  const available = await runtime.models.getAvailable(selected.provider, { signal });
   if (!hasPublishableModel(runtime, available)) {
     throw new Error(
-      `provider ${parsed.provider} exposes no usable models for account ${account}`,
+      `provider ${selected.provider} exposes no usable models for account ${account}`,
     );
   }
 
-  const finalCredential = await staged.read(parsed.provider, { signal })
+  const finalCredential = await staged.read(selected.provider, { signal })
     ?? credential;
-  const modelCache = await stagedModels.read(parsed.provider, { signal });
+  const modelCache = await stagedModels.read(selected.provider, { signal });
   if (modelCache) {
     await createAccountModelsStore({
       path: modelsCachePath,
       account,
-      provider: parsed.provider,
-    }).write(parsed.provider, modelCache, { signal });
+      provider: selected.provider,
+    }).write(selected.provider, modelCache, { signal });
   } else {
     try {
       await deleteAccountModels({ path: modelsCachePath, account });
@@ -148,15 +156,30 @@ export async function login(argv, options = {}) {
   const destination = createAccountCredentialStore({
     path: authPath,
     account,
-    provider: parsed.provider,
+    provider: selected.provider,
   });
   await destination.modify(
-    parsed.provider,
+    selected.provider,
     async () => structuredClone(finalCredential),
     { signal },
   );
   if (announce) output.write(`stored ${finalCredential.type} credential for ${account}\n`);
   return { account, credentialType: finalCredential.type };
+}
+
+function normalizeLoginRequest(value) {
+  const provider = routeName(value.provider, "provider name");
+  const account = value.account === undefined || value.account === ""
+    ? undefined
+    : routeName(value.account, "account name");
+  return Object.freeze({
+    provider,
+    account,
+    apiKeyEnv: value.apiKeyEnv,
+    apiKeyStdin: value.apiKeyStdin ?? false,
+    authentication: loginAuthentication(value.authentication),
+    interactive: value.interactive,
+  });
 }
 
 function loginAuthentication(value) {

@@ -716,7 +716,9 @@ An unspecified Login authentication method MUST select OAuth when the provider
 offers it and otherwise select its native API-key or ambient-credential method.
 The Login response MUST report the concrete method selected.
 Logout and Rename are unary Admin calls and MUST NOT require a standard-I/O
-attachment.
+attachment. Cyclo MUST hold the selected runtime's operation lock from endpoint
+resolution through the Admin response so a concurrent Cyclo lifecycle command
+cannot replace the gateway generation during either mutation.
 
 ### 10.5 Store destruction
 

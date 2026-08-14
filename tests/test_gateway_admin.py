@@ -81,6 +81,22 @@ class FakeTools:
         self.deleted_volumes.append(name)
 
 
+class FakeStore:
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ...]] = []
+        self.lock_depth = 0
+
+    @contextmanager
+    def locked(self, **options: object):
+        self.calls.append(("lock", options))
+        self.lock_depth += 1
+        try:
+            yield
+        finally:
+            self.lock_depth -= 1
+            self.calls.append(("unlock",))
+
+
 class FakeDComp:
     def __init__(self) -> None:
         self.calls: list[tuple[object, ...]] = []
@@ -120,6 +136,7 @@ class FakeRuntime:
         self.gateway_port_calls = 0
         self.shutdown_calls = 0
         self.dcomp = FakeDComp()
+        self.store = FakeStore()
         self.tools = FakeTools()
         self.name = "cyclo-test"
 
@@ -263,7 +280,7 @@ def test_oauth_login_inherits_stdio_and_does_not_restart_gateway(
     ]
 
 
-def test_logout_and_rename_are_simple_admin_calls(
+def test_logout_and_rename_hold_runtime_lock_through_admin_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = FakeRuntime()
@@ -271,12 +288,15 @@ def test_logout_and_rename_are_simple_admin_calls(
     calls: list[tuple[object, ...]] = []
     monkeypatch.setattr(
         "cyclo.gateway_client.logout",
-        lambda port, account: calls.append(("logout", port, account)) or account,
+        lambda port, account: calls.append(
+            ("logout", port, account, runtime.store.lock_depth)
+        )
+        or account,
     )
     monkeypatch.setattr(
         "cyclo.gateway_client.rename",
         lambda port, account, new_account: calls.append(
-            ("rename", port, account, new_account)
+            ("rename", port, account, new_account, runtime.store.lock_depth)
         )
         or (account, new_account),
     )
@@ -286,8 +306,14 @@ def test_logout_and_rename_are_simple_admin_calls(
     admin.rename("work", "personal")
 
     assert calls == [
-        ("logout", GATEWAY_PORT, "work"),
-        ("rename", GATEWAY_PORT, "work", "personal"),
+        ("logout", GATEWAY_PORT, "work", 1),
+        ("rename", GATEWAY_PORT, "work", "personal", 1),
+    ]
+    assert runtime.store.calls == [
+        ("lock", {"bind_host_config": False}),
+        ("unlock",),
+        ("lock", {"bind_host_config": False}),
+        ("unlock",),
     ]
     assert runtime.dcomp.calls == []
     assert output.getvalue() == (

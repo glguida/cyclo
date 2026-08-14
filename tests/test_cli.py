@@ -826,21 +826,10 @@ def test_gateway_login_arguments_do_not_expand_secret_environment() -> None:
     ]
 
 
-def test_gateway_account_commands_delegate_concurrency_to_component_interface(
+def test_gateway_account_commands_delegate_to_admin_interface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[str, ...]] = []
-
-    class Store(MemoryStore):
-        def locked(self, **_options):
-            class Lock:
-                def __enter__(self):
-                    calls.append(("lock",))
-
-                def __exit__(self, *_args):
-                    calls.append(("unlock",))
-
-            return Lock()
 
     class Admin:
         def __init__(self, _runtime):
@@ -854,7 +843,7 @@ def test_gateway_account_commands_delegate_concurrency_to_component_interface(
         def rename(account: str, new_account: str) -> None:
             calls.append(("rename", account, new_account))
 
-    store = Store()
+    store = MemoryStore()
     monkeypatch.setattr("cyclo.cli.state_store", lambda _args: store)
     monkeypatch.setattr("cyclo.cli.cyclo_runtime", lambda _args, _store: object())
     monkeypatch.setattr("cyclo.cli.GatewayAdmin", Admin)

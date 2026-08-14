@@ -4,14 +4,14 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import { HealthStatus } from "@cyclo/component/contract";
 import { AuthenticationMethod } from "@cyclo/gateway-protocol/contract";
 
-import { logout, rename } from "./accounts.mjs";
+import { logoutAccount, renameAccount } from "./accounts.mjs";
 import {
   aggregateUsageFile,
   createUsageAudit,
   usageRecord,
 } from "./audit.mjs";
 import { buildCatalogue } from "./catalogue.mjs";
-import { login } from "./login.mjs";
+import { loginAccount } from "./login.mjs";
 import { createPiAdapter, GatewayCredentialError } from "./pi-adapter.mjs";
 import { getPiProvider, getPiProviders } from "./pi-registry.mjs";
 import { discoverSupportedProviders } from "./providers.mjs";
@@ -56,9 +56,9 @@ export async function createGatewayServices(options = {}) {
   const aggregateUsage = options.aggregateUsage ?? aggregateUsageFile;
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
-  const loginOperation = options.login ?? login;
-  const logoutOperation = options.logout ?? logout;
-  const renameOperation = options.rename ?? rename;
+  const loginOperation = options.login ?? loginAccount;
+  const logoutOperation = options.logout ?? logoutAccount;
+  const renameOperation = options.rename ?? renameAccount;
   const mutate = serialExecutor();
 
   const reloadCatalogue = async () => {
@@ -158,15 +158,16 @@ export async function createGatewayServices(options = {}) {
       login(request, context = {}) {
         return mutate(async () => {
           const authentication = loginAuthentication(request.authentication);
-          const arguments_ = [request.provider];
-          if (request.account) arguments_.push("--as", request.account);
-          if (authentication === "api_key") arguments_.push("--api-key-stdin");
-          const result = await loginOperation(arguments_, {
+          const result = await loginOperation({
+            provider: request.provider,
+            account: request.account || undefined,
+            authentication,
+            interactive: request.interactive,
+            apiKeyStdin: authentication === "api_key",
+          }, {
             env,
             input,
             output,
-            interactive: request.interactive,
-            authentication,
             announce: false,
             signal: context.signal,
             getProvider,
@@ -181,7 +182,10 @@ export async function createGatewayServices(options = {}) {
 
       logout(request, context = {}) {
         return mutate(async () => {
-          const result = await logoutOperation([request.account], { env, output: null });
+          const result = await logoutOperation(
+            { account: request.account },
+            { env, output: null },
+          );
           await reloadCatalogue();
           return { account: result.account };
         }, context.signal);
@@ -190,7 +194,7 @@ export async function createGatewayServices(options = {}) {
       rename(request, context = {}) {
         return mutate(async () => {
           const result = await renameOperation(
-            [request.account, request.newAccount],
+            { account: request.account, newAccount: request.newAccount },
             { env, output: null },
           );
           await reloadCatalogue();

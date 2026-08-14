@@ -23,7 +23,7 @@ import { PI_INFERENCE_FORMAT } from "@cyclo/provider/protocol";
 
 import { aggregateUsageFile } from "../src/audit.mjs";
 import { buildCatalogue } from "../src/catalogue.mjs";
-import { login } from "../src/login.mjs";
+import { login, loginAccount } from "../src/login.mjs";
 import { createPiAdapter } from "../src/pi-adapter.mjs";
 import { createGatewayServer } from "../src/server.mjs";
 import { createGatewayServices } from "../src/services.mjs";
@@ -61,15 +61,15 @@ test("admin mutations serialize without blocking inference or discovery", async 
       },
     },
     audit: { async record() {} },
-    async logout(arguments_) {
-      calls.push(["logout", ...arguments_]);
+    async logout(request) {
+      calls.push(["logout", request.account]);
       adminStarted.resolve();
       await finishLogout.promise;
-      return { account: arguments_[0] };
+      return { account: request.account };
     },
-    async rename(arguments_) {
-      calls.push(["rename", ...arguments_]);
-      return { account: arguments_[0], newAccount: arguments_[1] };
+    async rename(request) {
+      calls.push(["rename", request.account, request.newAccount]);
+      return { account: request.account, newAccount: request.newAccount };
     },
   });
 
@@ -117,17 +117,17 @@ test("admin login uses attached component I/O while logout and rename are simple
     audit: { check() {} },
     input,
     output,
-    async login(arguments_, options) {
-      calls.push(["login", arguments_, options.input, options.output, options.interactive]);
+    async login(request, options) {
+      calls.push(["login", request, options.input, options.output]);
       return { account: "work", credentialType: "api_key" };
     },
-    async logout(arguments_, options) {
-      calls.push(["logout", arguments_, options.output]);
-      return { account: arguments_[0] };
+    async logout(request, options) {
+      calls.push(["logout", request, options.output]);
+      return { account: request.account };
     },
-    async rename(arguments_, options) {
-      calls.push(["rename", arguments_, options.output]);
-      return { account: arguments_[0], newAccount: arguments_[1] };
+    async rename(request, options) {
+      calls.push(["rename", request, options.output]);
+      return { account: request.account, newAccount: request.newAccount };
     },
   });
 
@@ -151,9 +151,15 @@ test("admin login uses attached component I/O while logout and rename are simple
     newAccount: "personal",
   });
   assert.deepEqual(calls, [
-    ["login", ["openai", "--as", "work", "--api-key-stdin"], input, output, true],
-    ["logout", ["work"], null],
-    ["rename", ["work", "personal"], null],
+    ["login", {
+      provider: "openai",
+      account: "work",
+      authentication: "api_key",
+      interactive: true,
+      apiKeyStdin: true,
+    }, input, output],
+    ["logout", { account: "work" }, null],
+    ["rename", { account: "work", newAccount: "personal" }, null],
   ]);
   await assert.rejects(
     services.admin.login({ provider: "openai", authentication: 99 }),
@@ -182,7 +188,7 @@ test("real admin API-key login consumes one attached stdin line", async (t) => {
     audit: { check() {} },
     input,
     output,
-    login,
+    login: loginAccount,
   });
 
   assert.deepEqual(await services.admin.login({

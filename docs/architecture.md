@@ -373,9 +373,11 @@ operations are:
 - `gateway login`: attach the terminal fd 0/1/2 streams to the running gateway
   while calling its Admin.Login interface; and
 - `gateway logout/rename`: call unary Admin operations on the running gateway.
-  These commands do not reconcile or restart components. All Admin operations
-  are serialized inside the gateway; logout is local removal rather than
-  provider-side revocation.
+  Cyclo holds the runtime operation lock from dynamic-port resolution through
+  the response, preventing a concurrent Cyclo lifecycle command from replacing
+  that gateway generation. These commands do not reconcile or restart
+  components. All Admin operations are serialized inside the gateway; logout is
+  local removal rather than provider-side revocation.
 
 `ps`, `inspect`, `logs`, generic component inspection/restart,
 `providers status`, `gateway status`, `doctor`, and the fleet dashboard inspect

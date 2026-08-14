@@ -91,17 +91,19 @@ class GatewayAdmin:
     def logout(self, account: str) -> None:
         if not account:
             raise CycloError("gateway logout requires an account")
-        removed = gateway_client.logout(self._gateway_port(), account)
+        with self.runtime.store.locked(bind_host_config=False):
+            removed = gateway_client.logout(self._gateway_port(), account)
         print(f"removed stored credential for {removed}", file=self.output)
 
     def rename(self, account: str, new_account: str) -> None:
         if not account or not new_account:
             raise CycloError("gateway rename requires two account names")
-        source, target = gateway_client.rename(
-            self._gateway_port(),
-            account,
-            new_account,
-        )
+        with self.runtime.store.locked(bind_host_config=False):
+            source, target = gateway_client.rename(
+                self._gateway_port(),
+                account,
+                new_account,
+            )
         print(f"renamed stored credential {source} to {target}", file=self.output)
 
     def credential_volume(self) -> str:

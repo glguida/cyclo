@@ -8,7 +8,11 @@ const DEFAULT_AUTH_PATH = "/var/lib/cyclo-gateway/auth.json";
 
 export async function logout(argv, options = {}) {
   if (argv.length !== 1) throw new Error("usage: logout ACCOUNT");
-  const account = routeName(argv[0], "account name");
+  return logoutAccount({ account: argv[0] }, options);
+}
+
+export async function logoutAccount(request, options = {}) {
+  const account = routeName(request.account, "account name");
   const env = options.env ?? process.env;
   const output = options.output === undefined ? process.stdout : options.output;
   await updateCredentialStore(authPath(env), (candidate) => {
@@ -24,8 +28,12 @@ export async function logout(argv, options = {}) {
 
 export async function rename(argv, options = {}) {
   if (argv.length !== 2) throw new Error("usage: rename OLD_ACCOUNT NEW_ACCOUNT");
-  const source = routeName(argv[0], "source account name");
-  const target = routeName(argv[1], "target account name");
+  return renameAccount({ account: argv[0], newAccount: argv[1] }, options);
+}
+
+export async function renameAccount(request, options = {}) {
+  const source = routeName(request.account, "source account name");
+  const target = routeName(request.newAccount, "target account name");
   if (source === target) throw new Error("source and target account names must differ");
   const env = options.env ?? process.env;
   const output = options.output === undefined ? process.stdout : options.output;

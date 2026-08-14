@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import re
-from typing import Mapping
+from typing import Callable, Mapping
 
 from .dcomp_system import (
     GATEWAY_ADMIN_SERVICE,
@@ -9,10 +8,10 @@ from .dcomp_system import (
     GATEWAY_USAGE_SERVICE,
 )
 from .errors import CycloError
+from .model_ids import is_provider_prefix, split_public_model_id
 from .provider_client import unary
 
 
-_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
 _AUTHENTICATION = {
     "auto": "AUTHENTICATION_METHOD_UNSPECIFIED",
     "oauth": "AUTHENTICATION_METHOD_OAUTH",
@@ -39,7 +38,7 @@ def list_login_providers(port: int) -> tuple[dict[str, object], ...]:
         source = f"gateway discovery providers[{index}]"
         value = _object(item, source)
         provider = {
-            "id": _name(value.get("id"), f"{source}.id"),
+            "id": _provider_prefix(value.get("id"), f"{source}.id"),
             "description": _text(value.get("description"), f"{source}.description"),
             "oauth": _boolean(value.get("oauth", False), f"{source}.oauth"),
             "api_key": _boolean(value.get("apiKey", False), f"{source}.apiKey"),
@@ -63,10 +62,12 @@ def get_usage(port: int) -> dict[str, object]:
         "by_provider": _counter_map(
             document.get("byProvider", {}),
             "gateway usage byProvider",
+            _provider_prefix,
         ),
         "by_model": _counter_map(
             document.get("byModel", {}),
             "gateway usage byModel",
+            _public_model_id,
         ),
     }
 
@@ -83,12 +84,12 @@ def login(
     if selected is None:
         raise CycloError("gateway login authentication must be auto, oauth, or api_key")
     request = {
-        "provider": _name(provider, "gateway login provider"),
+        "provider": _provider_prefix(provider, "gateway login provider"),
         "authentication": selected,
         "interactive": _boolean(interactive, "gateway login interactive"),
     }
     if account:
-        request["account"] = _name(account, "gateway login account")
+        request["account"] = _provider_prefix(account, "gateway login account")
     response = _gateway_unary(
         port,
         GATEWAY_ADMIN_SERVICE,
@@ -97,7 +98,10 @@ def login(
         timeout=None,
     )
     return {
-        "account": _name(response.get("account"), "gateway login response account"),
+        "account": _provider_prefix(
+            response.get("account"),
+            "gateway login response account",
+        ),
         "authentication": _authentication(
             response.get("authentication"),
             "gateway login response authentication",
@@ -106,33 +110,36 @@ def login(
 
 
 def logout(port: int, account: str) -> str:
-    requested = _name(account, "gateway logout account")
+    requested = _provider_prefix(account, "gateway logout account")
     response = _gateway_unary(
         port,
         GATEWAY_ADMIN_SERVICE,
         "Logout",
         {"account": requested},
     )
-    returned = _name(response.get("account"), "gateway logout response account")
+    returned = _provider_prefix(
+        response.get("account"),
+        "gateway logout response account",
+    )
     if returned != requested:
         raise CycloError("invalid gateway logout response: account does not match request")
     return returned
 
 
 def rename(port: int, account: str, new_account: str) -> tuple[str, str]:
-    source = _name(account, "gateway rename account")
-    target = _name(new_account, "gateway rename new account")
+    source = _provider_prefix(account, "gateway rename account")
+    target = _provider_prefix(new_account, "gateway rename new account")
     response = _gateway_unary(
         port,
         GATEWAY_ADMIN_SERVICE,
         "Rename",
         {"account": source, "newAccount": target},
     )
-    returned_source = _name(
+    returned_source = _provider_prefix(
         response.get("account"),
         "gateway rename response account",
     )
-    returned_target = _name(
+    returned_target = _provider_prefix(
         response.get("newAccount"),
         "gateway rename response new account",
     )
@@ -166,9 +173,17 @@ def _object(value: object, source: str) -> Mapping[str, object]:
     return value
 
 
-def _name(value: object, source: str) -> str:
-    if not isinstance(value, str) or _NAME_RE.fullmatch(value) is None:
-        raise CycloError(f"invalid {source}: expected a component-safe name")
+def _provider_prefix(value: object, source: str) -> str:
+    if not is_provider_prefix(value):
+        raise CycloError(f"invalid {source}: expected a provider/account prefix")
+    assert isinstance(value, str)
+    return value
+
+
+def _public_model_id(value: object, source: str) -> str:
+    if split_public_model_id(value) is None:
+        raise CycloError(f"invalid {source}: expected a public model ID")
+    assert isinstance(value, str)
     return value
 
 
@@ -176,7 +191,6 @@ def _text(value: object, source: str) -> str:
     if (
         not isinstance(value, str)
         or not value
-        or len(value) > 1024
         or any(ord(character) < 0x20 or ord(character) == 0x7F for character in value)
     ):
         raise CycloError(f"invalid {source}: expected safe non-empty text")
@@ -231,10 +245,14 @@ def _counters(value: object, source: str) -> dict[str, object]:
     }
 
 
-def _counter_map(value: object, source: str) -> dict[str, object]:
+def _counter_map(
+    value: object,
+    source: str,
+    key: Callable[[object, str], str],
+) -> dict[str, object]:
     raw = _object(value, source)
     return {
-        _text(name, f"{source} key"): _counters(counters, f"{source}[{name!r}]")
+        key(name, f"{source} key"): _counters(counters, f"{source}[{name!r}]")
         for name, counters in raw.items()
     }
 

@@ -322,19 +322,6 @@ class CycloRuntime:
         definition = self.materialize(host_images, selected)
         return self._apply_definition(definition)
 
-    def apply_gateway(self) -> AppliedSystem:
-        """Apply only the fixed gateway, for isolated credential administration."""
-
-        gateway = self.build_gateway()
-        definition = self.materializer.materialize(
-            System(
-                self.name,
-                (self._gateway_component(gateway),),
-                (),
-            )
-        )
-        return self._apply_definition(definition, wait=False)
-
     def _apply_definition(
         self,
         definition: MaterializedSystem,
