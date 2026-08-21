@@ -26,6 +26,7 @@ from cyclo.dcomp import (
     DCompComponentStatus,
     DCompNetworkStatus,
     DCompPublishedPort,
+    DCompProxyStatus,
     DCompStatus,
 )
 from cyclo.errors import CycloError
@@ -396,7 +397,7 @@ def runtime_status(
             for component in components
         ) and all(not network.problem for network in networks)
     return DCompStatus(
-        api_version=1,
+        api_version=2,
         name="cyclo-test",
         desired=desired,
         operational=operational,
@@ -405,6 +406,12 @@ def runtime_status(
         phase=phase,
         networks=networks,
         components=components,
+        proxy=DCompProxyStatus(
+            instance_id="proxy" if desired else "",
+            digest="sha256:wiring" if desired else "",
+            pid=1234 if desired else 0,
+            ready=desired,
+        ),
     )
 
 
@@ -846,7 +853,7 @@ def test_snapshot_exposes_dcomp_component_and_network_problems(
             phase="start",
             networks=(
                 DCompNetworkStatus(
-                    key="link:mapped-alpha.provider",
+                    key="component/mapped-alpha",
                     id="network-id",
                     internal=True,
                     problem="recorded network is absent",
@@ -868,7 +875,7 @@ def test_snapshot_exposes_dcomp_component_and_network_problems(
     ]
     assert result["source_errors"] == [
         "runtime operation in progress: up (start)",
-        "runtime network link:mapped-alpha.provider: "
+        "runtime network component/mapped-alpha: "
         "recorded network is absent",
     ]
     assert result["runtime"]["components"][1]["problem"] == (

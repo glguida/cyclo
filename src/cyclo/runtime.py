@@ -9,7 +9,7 @@ from . import __version__
 from .authority import trusted_host_roots, validate_project_authority
 from .dcomp import DCompClient, DCompStatus
 from .dcomp_system import (
-    DCOMP_COMPONENT_PORT,
+    COMPONENT_API_PORT,
     Component,
     Link,
     MaterializedSystem,
@@ -18,9 +18,6 @@ from .dcomp_system import (
     PublishedPort,
     System,
     Volume,
-    gateway_admin_endpoint,
-    gateway_discovery_endpoint,
-    gateway_usage_endpoint,
     provider_endpoint,
 )
 from .errors import CycloError
@@ -46,7 +43,7 @@ from .team.image import TeamImageBuilder, require_non_root_team_host
 
 
 GATEWAY_STORE = "/var/lib/cyclo-gateway"
-OPENAI_HTTP_PORT = 8080
+OPENAI_HTTP_PORT = COMPONENT_API_PORT
 
 
 @dataclass(frozen=True)
@@ -167,7 +164,9 @@ class CycloRuntime:
             ports: tuple[PublishedPort, ...] = ()
             outer = provider.name == self.host.outer_component
             if outer:
-                ports = (PublishedPort("127.0.0.1", 0, 50051),)
+                ports = (
+                    PublishedPort("127.0.0.1", 0, COMPONENT_API_PORT),
+                )
             components.append(
                 Component(
                     provider.name,
@@ -177,8 +176,8 @@ class CycloRuntime:
                     arguments=provider.arguments,
                     ports=ports,
                     # DComp requires an externally routed base network for a
-                    # published host socket. Provider links still use their
-                    # dedicated private networks.
+                    # published host socket. Provider links use proxy-owned
+                    # Unix sockets and do not share that network.
                     egress=outer,
                 )
             )
@@ -357,6 +356,16 @@ class CycloRuntime:
             or observed.operation
             or observed.components
             or observed.networks
+            or observed.retiring_components
+            or observed.retiring_networks
+            or observed.proxy.instance_id
+            or observed.proxy.digest
+            or observed.proxy.pid
+            or observed.proxy.ready
+            or observed.proxy.inputs
+            or observed.proxy.outputs
+            or observed.proxy.active_connections
+            or observed.proxy.problem
         ):
             raise CycloError(
                 "DComp shutdown completed but runtime resources remain "
@@ -424,7 +433,7 @@ class CycloRuntime:
             port.host_port
             for port in component.published_ports
             if port.protocol == "tcp"
-            and port.container_port == DCOMP_COMPONENT_PORT
+            and port.container_port == COMPONENT_API_PORT
             and port.host_ip == "127.0.0.1"
         ]
         if len(matches) != 1 or matches[0] <= 0:
@@ -440,7 +449,7 @@ class CycloRuntime:
             port.host_port
             for port in component.published_ports
             if port.protocol == "tcp"
-            and port.container_port == DCOMP_COMPONENT_PORT
+            and port.container_port == COMPONENT_API_PORT
             and port.host_ip == "127.0.0.1"
         ]
         if len(matches) != 1 or matches[0] <= 0:
@@ -486,6 +495,9 @@ class CycloRuntime:
             raise CycloError(
                 f"DComp operation {status.operation!r} is still pending{phase}"
             )
+        if not status.proxy.ready or status.proxy.problem:
+            detail = f": {status.proxy.problem}" if status.proxy.problem else ""
+            raise CycloError(f"DComp component proxy is not ready{detail}")
         self._require_component_ready(
             status,
             self.host.outer_component,
@@ -505,14 +517,9 @@ class CycloRuntime:
         return Component(
             "gateway",
             image.id,
-            outputs=(
-                provider_endpoint(),
-                gateway_discovery_endpoint(),
-                gateway_usage_endpoint(),
-                gateway_admin_endpoint(),
-            ),
+            outputs=(provider_endpoint(),),
             volumes=(Volume("credentials", GATEWAY_STORE),),
-            ports=(PublishedPort("127.0.0.1", 0, DCOMP_COMPONENT_PORT),),
+            ports=(PublishedPort("127.0.0.1", 0, COMPONENT_API_PORT),),
             egress=True,
         )
 

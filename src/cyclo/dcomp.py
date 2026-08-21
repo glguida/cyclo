@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator, Mapping, TextIO
 
@@ -16,10 +16,10 @@ from .errors import CycloError
 from .state import StateStore
 
 
-DCOMP_API_VERSION = 1
-DCOMP_MIN_VERSION = "0.1.2"
+DCOMP_API_VERSION = 2
+DCOMP_MIN_VERSION = "0.2.0"
 DCOMP_EXECUTABLE_ENV = "CYCLO_DCOMP"
-_DCOMP_MIN_VERSION_CORE = (0, 1, 2)
+_DCOMP_MIN_VERSION_CORE = (0, 2, 0)
 _SEMANTIC_VERSION_RE = re.compile(
     r"^(0|[1-9][0-9]*)\."
     r"(0|[1-9][0-9]*)\."
@@ -63,6 +63,18 @@ class DCompNetworkStatus:
 
 
 @dataclass(frozen=True)
+class DCompProxyStatus:
+    instance_id: str = ""
+    digest: str = ""
+    pid: int = 0
+    ready: bool = False
+    inputs: int = 0
+    outputs: int = 0
+    active_connections: int = 0
+    problem: str = ""
+
+
+@dataclass(frozen=True)
 class DCompStatus:
     api_version: int
     name: str
@@ -73,6 +85,9 @@ class DCompStatus:
     phase: str
     networks: tuple[DCompNetworkStatus, ...]
     components: tuple[DCompComponentStatus, ...]
+    proxy: DCompProxyStatus = field(default_factory=DCompProxyStatus)
+    retiring_networks: tuple[DCompNetworkStatus, ...] = ()
+    retiring_components: tuple[DCompComponentStatus, ...] = ()
 
     def component(self, name: str) -> DCompComponentStatus | None:
         return next(
@@ -92,6 +107,7 @@ class DCompClient:
     ) -> None:
         self.store = store
         self.state_root = store.root / "dcomp"
+        self.runtime_root = store.root / "dcomp-runtime"
         self._environment = dict(
             os.environ if environment is None else environment
         )
@@ -267,6 +283,8 @@ class DCompClient:
             self.executable,
             "--state-root",
             os.fspath(self.state_root),
+            "--runtime-root",
+            os.fspath(self.runtime_root),
             "attach",
             "--ready-fd",
             str(ready_write),
@@ -359,7 +377,12 @@ class DCompClient:
     ) -> subprocess.CompletedProcess[str]:
         command = [self.executable]
         if stateful:
-            command.extend(["--state-root", os.fspath(self.state_root)])
+            command.extend([
+                "--state-root",
+                os.fspath(self.state_root),
+                "--runtime-root",
+                os.fspath(self.runtime_root),
+            ])
         command.extend(arguments)
         try:
             process = subprocess.run(
@@ -541,6 +564,16 @@ def _array(
     return result
 
 
+def _optional_array(
+    value: Mapping[str, object],
+    key: str,
+    source: str,
+) -> list[object]:
+    if key not in value:
+        return []
+    return _array(value, key, source)
+
+
 def _nested_object(value: object, source: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise CycloError(f"invalid {source} response: expected an object")
@@ -565,8 +598,28 @@ def _status_from_json(raw: str | None) -> DCompStatus:
         _component_from_object(item, index)
         for index, item in enumerate(_array(payload, "components", source))
     )
+    retiring_networks = tuple(
+        _network_from_object(item, index, collection="retiring_networks")
+        for index, item in enumerate(
+            _optional_array(payload, "retiring_networks", source)
+        )
+    )
+    retiring_components = tuple(
+        _component_from_object(item, index, collection="retiring_components")
+        for index, item in enumerate(
+            _optional_array(payload, "retiring_components", source)
+        )
+    )
     _require_unique((network.key for network in networks), "network keys")
     _require_unique((component.name for component in components), "component names")
+    _require_unique(
+        (network.key for network in retiring_networks),
+        "retiring network keys",
+    )
+    _require_unique(
+        (component.name for component in retiring_components),
+        "retiring component names",
+    )
     return DCompStatus(
         api_version=api_version,
         name=_string(payload, "name", source),
@@ -577,11 +630,38 @@ def _status_from_json(raw: str | None) -> DCompStatus:
         phase=_string(payload, "phase", source),
         networks=networks,
         components=components,
+        proxy=_proxy_from_object(payload.get("proxy")),
+        retiring_networks=retiring_networks,
+        retiring_components=retiring_components,
     )
 
 
-def _network_from_object(value: object, index: int) -> DCompNetworkStatus:
-    source = f"dcomp status networks[{index}]"
+def _proxy_from_object(value: object) -> DCompProxyStatus:
+    source = "dcomp status proxy"
+    payload = _nested_object(value, source)
+    return DCompProxyStatus(
+        instance_id=_string(payload, "instance_id", source),
+        digest=_string(payload, "digest", source),
+        pid=_nonnegative_integer(payload, "pid", source),
+        ready=_boolean(payload, "ready", source),
+        inputs=_nonnegative_integer(payload, "inputs", source),
+        outputs=_nonnegative_integer(payload, "outputs", source),
+        active_connections=_nonnegative_integer(
+            payload,
+            "active_connections",
+            source,
+        ),
+        problem=_string(payload, "problem", source),
+    )
+
+
+def _network_from_object(
+    value: object,
+    index: int,
+    *,
+    collection: str = "networks",
+) -> DCompNetworkStatus:
+    source = f"dcomp status {collection}[{index}]"
     payload = _nested_object(value, source)
     return DCompNetworkStatus(
         key=_string(payload, "key", source),
@@ -591,11 +671,21 @@ def _network_from_object(value: object, index: int) -> DCompNetworkStatus:
     )
 
 
-def _component_from_object(value: object, index: int) -> DCompComponentStatus:
-    source = f"dcomp status components[{index}]"
+def _component_from_object(
+    value: object,
+    index: int,
+    *,
+    collection: str = "components",
+) -> DCompComponentStatus:
+    source = f"dcomp status {collection}[{index}]"
     payload = _nested_object(value, source)
     ports = tuple(
-        _published_port_from_object(item, index, port_index)
+        _published_port_from_object(
+            item,
+            index,
+            port_index,
+            collection=collection,
+        )
         for port_index, item in enumerate(
             _array(payload, "published_ports", source)
         )
@@ -615,9 +705,11 @@ def _published_port_from_object(
     value: object,
     component_index: int,
     port_index: int,
+    *,
+    collection: str = "components",
 ) -> DCompPublishedPort:
     source = (
-        f"dcomp status components[{component_index}]"
+        f"dcomp status {collection}[{component_index}]"
         f".published_ports[{port_index}]"
     )
     payload = _nested_object(value, source)
@@ -648,6 +740,19 @@ def _port(
     if not minimum <= port <= 65535:
         raise CycloError(f"invalid {source} response: {key} is out of range")
     return port
+
+
+def _nonnegative_integer(
+    value: Mapping[str, object],
+    key: str,
+    source: str,
+) -> int:
+    result = _integer(value, key, source)
+    if result < 0:
+        raise CycloError(
+            f"invalid {source} response: {key} must not be negative"
+        )
+    return result
 
 
 def _require_unique(values: Iterable[str], description: str) -> None:

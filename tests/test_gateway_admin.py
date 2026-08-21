@@ -10,6 +10,7 @@ import pytest
 from cyclo.dcomp import (
     DCompComponentStatus,
     DCompPublishedPort,
+    DCompProxyStatus,
     DCompStatus,
 )
 from cyclo.errors import CycloError
@@ -42,7 +43,7 @@ def component(
                 protocol="tcp",
                 host_ip="127.0.0.1",
                 host_port=GATEWAY_PORT,
-                container_port=50051,
+                container_port=8080,
             ),
         ),
     )
@@ -54,7 +55,7 @@ def status(
     operation: str = "",
 ) -> DCompStatus:
     return DCompStatus(
-        api_version=1,
+        api_version=2,
         name="cyclo-test",
         desired=desired,
         operational=desired
@@ -68,6 +69,12 @@ def status(
         phase="applying" if operation else "",
         networks=(),
         components=components,
+        proxy=DCompProxyStatus(
+            instance_id="proxy" if desired else "",
+            digest="sha256:wiring" if desired else "",
+            pid=1234 if desired else 0,
+            ready=desired,
+        ),
     )
 
 
@@ -102,7 +109,7 @@ class FakeDComp:
         self.calls: list[tuple[object, ...]] = []
 
     def require_compatible(self):
-        return SimpleNamespace(version="0.1.2", api_version=1)
+        return SimpleNamespace(version="0.2.0", api_version=2)
 
     @contextmanager
     def attach(

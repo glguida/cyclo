@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cyclo.dcomp import DCompComponentStatus, DCompStatus
+from cyclo.dcomp import DCompComponentStatus, DCompProxyStatus, DCompStatus
 from cyclo.dcomp_system import PROVIDER_SERVICE
 from cyclo.errors import CycloError
 from cyclo.runtime import CycloRuntime
@@ -22,7 +22,7 @@ from cyclo.team.image import require_non_root_team_host
 
 class NoDComp:
     def require_compatible(self):
-        return SimpleNamespace(version="0.1.2", api_version=1)
+        return SimpleNamespace(version="0.2.0", api_version=2)
 
 
 class NoImages:
@@ -37,7 +37,7 @@ class AppliedDComp:
         self.calls: list[str] = []
 
     def require_compatible(self):
-        return SimpleNamespace(version="0.1.2", api_version=1)
+        return SimpleNamespace(version="0.2.0", api_version=2)
 
     def check(self, _path: Path) -> None:
         self.calls.append("check")
@@ -159,7 +159,7 @@ def status(
     phase: str = "",
 ) -> DCompStatus:
     return DCompStatus(
-        api_version=1,
+        api_version=2,
         name="cyclo-test",
         desired=True,
         operational=not operation
@@ -172,6 +172,12 @@ def status(
         phase=phase,
         networks=(),
         components=components,
+        proxy=DCompProxyStatus(
+            instance_id="proxy",
+            digest="sha256:wiring",
+            pid=1234,
+            ready=True,
+        ),
     )
 
 
@@ -191,6 +197,7 @@ def test_empty_host_compiles_gateway_with_private_store_and_host_catalogue(
     assert gateway.volumes[0].name == "credentials"
     assert gateway.binds == ()
     assert gateway.ports[0].host_ip == "127.0.0.1"
+    assert gateway.ports[0].container_port == 8080
     assert gateway.egress
 
 
@@ -198,7 +205,7 @@ def test_shutdown_delegates_runtime_name_and_verifies_complete_absence(
     tmp_path: Path,
 ) -> None:
     absent = DCompStatus(
-        api_version=1,
+        api_version=2,
         name="cyclo-test",
         desired=False,
         operational=False,
@@ -269,7 +276,7 @@ class RecoveringDComp(AppliedDComp):
 
 def absent_status() -> DCompStatus:
     return DCompStatus(
-        api_version=1,
+        api_version=2,
         name="cyclo-test",
         desired=False,
         operational=False,
@@ -413,7 +420,7 @@ def test_provider_graph_and_openai_edge_compile_direct_interface_links(
     assert not first.egress
     assert first.ports == ()
     assert second.egress
-    assert second.ports[0].container_port == 50051
+    assert second.ports[0].container_port == 8080
     openai = next(item for item in system.components if item.name == "openai")
     assert openai.inputs[0].name == "provider"
     assert openai.outputs == ()

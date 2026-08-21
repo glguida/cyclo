@@ -15,6 +15,7 @@ from cyclo.dcomp import (
     DCompClient,
     DCompComponentStatus,
     DCompNetworkStatus,
+    DCompProxyStatus,
     DCompPublishedPort,
 )
 from cyclo.errors import CycloError
@@ -36,11 +37,21 @@ def status_json(*, operational: bool = True, name: str = "cyclo-test") -> str:
             "digest": "sha256:composition",
             "operation": "",
             "phase": "",
+            "proxy": {
+                "instance_id": "proxy-instance",
+                "digest": "sha256:wiring",
+                "pid": 1234,
+                "ready": True,
+                "inputs": 1,
+                "outputs": 1,
+                "active_connections": 1,
+                "problem": "",
+            },
             "networks": [
                 {
-                    "key": "link:gateway.provider",
+                    "key": "component/team",
                     "id": "network-id",
-                    "internal": True,
+                    "internal": False,
                     "problem": "",
                 }
             ],
@@ -131,6 +142,8 @@ def test_discovers_override_and_pins_state_and_docker_endpoint(
         "/opt/dcomp/bin/dcomp",
         "--state-root",
         str(tmp_path / "cyclo" / "dcomp"),
+        "--runtime-root",
+        str(tmp_path / "cyclo" / "dcomp-runtime"),
         "up",
         str(tmp_path / "system.dcomp"),
     ]
@@ -204,7 +217,7 @@ def test_rejects_incompatible_or_malformed_machine_version(
     install_fake_discovery(monkeypatch)
     replies = iter(
         [
-            json.dumps({"version": "9.0.0", "api_version": 2}),
+            json.dumps({"version": "9.0.0", "api_version": 3}),
             "dcomp version 0.1.0",
         ]
     )
@@ -223,7 +236,7 @@ def test_rejects_incompatible_or_malformed_machine_version(
         client.check(tmp_path / "system.dcomp")
 
 
-@pytest.mark.parametrize("version", ("0.1.0", "0.1.1", "0.1.2-alpha.1"))
+@pytest.mark.parametrize("version", ("0.1.2", "0.1.99", "0.2.0-alpha.1"))
 def test_rejects_dcomp_below_required_minimum_before_stateful_use(
     version: str,
     tmp_path: Path,
@@ -245,14 +258,14 @@ def test_rejects_dcomp_below_required_minimum_before_stateful_use(
     state = tmp_path / "state"
     client = DCompClient(StateStore(state), environment={"PATH": "/bin"})
 
-    with pytest.raises(CycloError, match=r"requires dcomp >= 0\.1\.2"):
+    with pytest.raises(CycloError, match=r"requires dcomp >= 0\.2\.0"):
         client.up(tmp_path / "system.dcomp")
 
     assert commands == [["/opt/dcomp/bin/dcomp", "version", "--json"]]
     assert not state.exists()
 
 
-@pytest.mark.parametrize("version", ("0.1.2", "0.1.2+local.2", "0.2.0"))
+@pytest.mark.parametrize("version", ("0.2.0", "0.2.0+local.2", "0.3.0"))
 def test_accepts_minimum_and_newer_semantic_dcomp_versions(
     version: str,
     tmp_path: Path,
@@ -327,11 +340,21 @@ def test_parses_typed_machine_status_and_accepts_degraded_exit_one(
     status = client.status("cyclo-test")
 
     assert not status.operational
+    assert status.proxy == DCompProxyStatus(
+        instance_id="proxy-instance",
+        digest="sha256:wiring",
+        pid=1234,
+        ready=True,
+        inputs=1,
+        outputs=1,
+        active_connections=1,
+        problem="",
+    )
     assert status.networks == (
         DCompNetworkStatus(
-            key="link:gateway.provider",
+            key="component/team",
             id="network-id",
-            internal=True,
+            internal=False,
             problem="",
         ),
     )
@@ -359,6 +382,8 @@ def test_parses_typed_machine_status_and_accepts_degraded_exit_one(
         "/opt/dcomp/bin/dcomp",
         "--state-root",
         str(tmp_path / "state" / "dcomp"),
+        "--runtime-root",
+        str(tmp_path / "state" / "dcomp-runtime"),
         "status",
         "--json",
         "cyclo-test",
@@ -395,6 +420,8 @@ def test_resolves_verified_volume_through_machine_api(
         "/opt/dcomp/bin/dcomp",
         "--state-root",
         str(tmp_path / "state" / "dcomp"),
+        "--runtime-root",
+        str(tmp_path / "state" / "dcomp-runtime"),
         "volume",
         "--json",
         "cyclo-test",
@@ -406,7 +433,7 @@ def test_resolves_verified_volume_through_machine_api(
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"api_version": 2}, "incompatible dcomp volume API"),
+        ({"api_version": 1}, "incompatible dcomp volume API"),
         ({"system": "other"}, "requested cyclo-test.gateway.credentials"),
         ({"name": ""}, "name is empty"),
         ({"name": 7}, "name must be a string"),
@@ -442,7 +469,7 @@ def test_volume_fails_closed_on_invalid_machine_data(
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"api_version": 2}, "incompatible dcomp status API"),
+        ({"api_version": 1}, "incompatible dcomp status API"),
         ({"name": "other"}, "requested 'cyclo-test', received 'other'"),
         ({"components": {}}, "components must be an array"),
         ({"desired": 1}, "desired must be a boolean"),
@@ -527,6 +554,8 @@ def test_all_control_methods_use_argv_and_check_api_once(
         "/opt/dcomp/bin/dcomp",
         "--state-root",
         str(tmp_path / "state" / "dcomp"),
+        "--runtime-root",
+        str(tmp_path / "state" / "dcomp-runtime"),
     ]
     assert commands == [
         ["/opt/dcomp/bin/dcomp", "version", "--json"],
@@ -565,6 +594,8 @@ def test_logs_stream_to_requested_output(
             "/opt/dcomp/bin/dcomp",
             "--state-root",
             str(tmp_path / "state" / "dcomp"),
+            "--runtime-root",
+            str(tmp_path / "state" / "dcomp-runtime"),
             "logs",
             "--follow",
             "cyclo-test",
@@ -583,7 +614,7 @@ def test_attach_uses_inherited_ready_descriptor_and_keeps_secret_off_argv(
         "#!/usr/bin/env python3\n"
         "import json, os, signal, sys, time\n"
         "if sys.argv[1:] == ['version', '--json']:\n"
-        "    print(json.dumps({'version': '0.1.2', 'api_version': 1}))\n"
+        "    print(json.dumps({'version': '0.2.0', 'api_version': 2}))\n"
         "    raise SystemExit(0)\n"
         "args = sys.argv[1:]\n"
         "fd = int(args[args.index('--ready-fd') + 1])\n"
@@ -618,9 +649,11 @@ def test_attach_uses_inherited_ready_descriptor_and_keeps_secret_off_argv(
         assert log.exists()
 
     document = json.loads(log.read_text(encoding="utf-8"))
-    assert document["argv"][:3] == [
+    assert document["argv"][:5] == [
         "--state-root",
         str(tmp_path / "state" / "dcomp"),
+        "--runtime-root",
+        str(tmp_path / "state" / "dcomp-runtime"),
         "attach",
     ]
     assert document["argv"][-2:] == ["cyclo-test", "gateway"]

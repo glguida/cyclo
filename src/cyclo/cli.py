@@ -1167,6 +1167,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if runtime is not None and status is not None:
         if not status.desired:
             failures.append("DComp system has not been applied")
+        elif not status.proxy.ready or status.proxy.problem:
+            detail = f": {status.proxy.problem}" if status.proxy.problem else ""
+            failures.append(f"DComp component proxy is not ready{detail}")
         try:
             providers = tuple(
                 provider.name for provider in runtime.host.providers

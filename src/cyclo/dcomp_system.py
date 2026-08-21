@@ -12,10 +12,7 @@ from .errors import CycloError
 
 
 PROVIDER_SERVICE = "cyclo.provider.v1.Provider"
-GATEWAY_DISCOVERY_SERVICE = "cyclo.gateway.v1.Discovery"
-GATEWAY_USAGE_SERVICE = "cyclo.gateway.v1.Usage"
-GATEWAY_ADMIN_SERVICE = "cyclo.gateway.v1.Admin"
-DCOMP_COMPONENT_PORT = 50051
+COMPONENT_API_PORT = 8080
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 _SERVICE_RE = re.compile(
@@ -499,18 +496,6 @@ class Materializer:
 
 def provider_endpoint(name: str = "provider") -> Endpoint:
     return Endpoint(PROVIDER_SERVICE, name)
-
-
-def gateway_discovery_endpoint(name: str = "discovery") -> Endpoint:
-    return Endpoint(GATEWAY_DISCOVERY_SERVICE, name)
-
-
-def gateway_admin_endpoint(name: str = "admin") -> Endpoint:
-    return Endpoint(GATEWAY_ADMIN_SERVICE, name)
-
-
-def gateway_usage_endpoint(name: str = "usage") -> Endpoint:
-    return Endpoint(GATEWAY_USAGE_SERVICE, name)
 
 
 def inputs(

@@ -188,6 +188,13 @@ def _runtime_value(status: DCompStatus | None) -> dict[str, object] | None:
         "digest": status.digest,
         "operation": status.operation,
         "phase": status.phase,
+        "proxy": {
+            "ready": status.proxy.ready,
+            "inputs": status.proxy.inputs,
+            "outputs": status.proxy.outputs,
+            "active_connections": status.proxy.active_connections,
+            "problem": status.proxy.problem,
+        },
         "networks": [
             {
                 "key": network.key,
@@ -253,6 +260,15 @@ class DashboardSnapshot:
         )
         source_errors.extend(provider_issues)
         if runtime_status is not None:
+            if runtime_status.desired and (
+                not runtime_status.proxy.ready or runtime_status.proxy.problem
+            ):
+                detail = (
+                    f": {runtime_status.proxy.problem}"
+                    if runtime_status.proxy.problem
+                    else ""
+                )
+                source_errors.append(f"runtime component proxy is not ready{detail}")
             if runtime_status.operation:
                 phase = runtime_status.phase or "unknown"
                 source_errors.append(

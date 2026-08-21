@@ -26,7 +26,7 @@ from cyclo.cli import (
     main,
     state_store,
 )
-from cyclo.dcomp import DCompComponentStatus, DCompStatus
+from cyclo.dcomp import DCompComponentStatus, DCompProxyStatus, DCompStatus
 from cyclo.errors import CycloError
 
 
@@ -68,7 +68,7 @@ class MemoryStore:
 
 def dcomp_status(*components: DCompComponentStatus) -> DCompStatus:
     return DCompStatus(
-        api_version=1,
+        api_version=2,
         name="cyclo-test",
         desired=True,
         operational=all(
@@ -80,6 +80,12 @@ def dcomp_status(*components: DCompComponentStatus) -> DCompStatus:
         phase="",
         networks=(),
         components=components,
+        proxy=DCompProxyStatus(
+            instance_id="proxy",
+            digest="sha256:wiring",
+            pid=1234,
+            ready=True,
+        ),
     )
 
 
@@ -757,8 +763,8 @@ def test_doctor_checks_applied_components_when_host_configuration_is_malformed(
     class Runtime:
         dcomp = SimpleNamespace(
             require_compatible=lambda: SimpleNamespace(
-                version="0.1.2",
-                api_version=1,
+                version="0.2.0",
+                api_version=2,
             )
         )
 
@@ -781,7 +787,7 @@ def test_doctor_checks_applied_components_when_host_configuration_is_malformed(
 
     assert cmd_doctor(namespace()) == 1
     output = capsys.readouterr().out
-    assert "ok  dcomp 0.1.2 (API 1)" in output
+    assert "ok  dcomp 0.2.0 (API 2)" in output
     assert "ok  component gateway" in output
     assert "ok  component fusion" in output
     assert "no  host configuration unavailable" in output
