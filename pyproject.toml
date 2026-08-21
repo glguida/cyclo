@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cyclo-agent"
-version = "0.2.6"
+version = "0.3.0"
 description = "Run Git-defined agent teams through an isolated credential proxy"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -83,6 +83,8 @@ namespaces = false
   "protocol/gateway/gen/**/*",
   "protocol/gateway/proto/**/*",
   "protocol/gateway/test/*",
+  "vendor/dcomp-component/*",
+  "vendor/dcomp-component/src/*",
   "gateway/*",
   "gateway/src/*",
   "gateway/test/*",

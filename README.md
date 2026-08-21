@@ -1,4 +1,4 @@
-<img src="docs/assets/banner.svg" alt="cyclo — Agentic systems, in a Git loop. A local-first agent runtime. V0.2.6, MIT, Linux, Python 3.10+, DComp." width="100%">
+<img src="docs/assets/banner.svg" alt="cyclo — Agentic systems, in a Git loop. A local-first agent runtime. V0.3.0, MIT, Linux, Python 3.10+, DComp." width="100%">
 
 Cyclo runs Git-defined agent teams against explicitly mounted projects. A
 credential gateway owns provider logins, optional provider components transform
@@ -17,7 +17,7 @@ startup.
 - Python 3.10 or newer;
 - Git;
 - a local Docker Engine reachable through a Unix socket; and
-- DComp 0.1.2 or newer with machine API version 1.
+- DComp 0.2.0 or newer with machine API version 2.
 
 Install DComp on `PATH`, or set `CYCLO_DCOMP` to its executable. Verify the
 machine interface before using Cyclo:
@@ -29,8 +29,11 @@ machine interface before using Cyclo:
 Cyclo refuses to build or run team workloads as host root. Run it as the user
 who owns the project files and may access Docker.
 
-Cyclo 0.2 is a fresh-install boundary. It does not import Cyclo 0.1 state or
-Docker resources.
+Cyclo 0.3 is a fresh-install boundary. Its DComp 0.2 port is wire-incompatible
+with Cyclo 0.2/DComp 0.1 components. Before upgrading, stop each Cyclo runtime
+with its old Cyclo/DComp installation so DComp 0.1 can remove the old
+containers and link networks. DComp 0.2 rejects an active 0.1 deployment
+instead of guessing its ownership.
 
 ## 02 · Default shared runtime
 
@@ -131,6 +134,15 @@ later in the file. The last provider declaration is the outer Provider used by
 teams and host-side catalogue calls; with no declarations, `gateway.provider`
 is outer.
 
+The protobuf interfaces are private component-to-component contracts. A
+Provider image that may be selected as outer must separately listen on
+container port `8080` and implement `GET /health` and `GET /v1/models` as its
+host API. Cyclo publishes only the selected outer Provider's API to a dynamic
+loopback port. The gateway owns the same Provider routes plus its independent
+login-provider, usage, login, logout, and rename REST routes.
+The exact JSON shapes are documented in
+[`docs/component-http-api.md`](docs/component-http-api.md).
+
 Cyclo ships a quota-aware Provider pooler as a bundled component source. Pool
 every model shared by two gateway accounts with:
 
@@ -155,9 +167,11 @@ invokes `docker build` with the real source context and lets Docker apply
 inspects the resulting immutable image ID, and gives only that ID to DComp. It
 keeps no source-digest cache or build history.
 
-DComp gives each direct interface link a private internal TCP network.
-Components receive only the targets for their declared inputs, such as
-`DCOMP_LINK_UPSTREAM=dns:///trace:50051`.
+DComp gives each declared input and output a proxy-owned Unix socket.
+Components receive only the sockets for their own endpoints, such as
+`DCOMP_IN_UPSTREAM=unix:///run/dcomp/in/upstream`. Cyclo's Node components
+use the DComp 0.2 SDK to connect inputs and serve outputs; they do not publish
+their private ConnectRPC interfaces as TCP listeners.
 
 Enable the bundled OpenAI HTTP edge independently of the Provider chain:
 
@@ -277,12 +291,12 @@ Cyclo CLI
                          │
                          v
                        DComp
-  └── owns containers, link networks, volumes, and operation recovery
+  └── owns containers, proxy sockets, egress networks, volumes, and recovery
 ```
 
-The gateway and outer Provider have explicitly published loopback endpoints.
-Cyclo uses the gateway endpoint for Discovery, Usage, and Admin and the outer
-Provider endpoint for model discovery. Team dashboards are published on the
+The gateway and outer Provider have explicitly published loopback REST
+endpoints. Cyclo uses the gateway routes for discovery, usage, and account
+administration and the outer Provider route for model discovery. Team dashboards are published on the
 address requested by `cyclo run`; the default is `127.0.0.1`. Normal teams have
 external network access. `--offline` removes that access and the dashboard
 publication while retaining the private Provider link.

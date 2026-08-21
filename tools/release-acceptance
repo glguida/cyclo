@@ -40,7 +40,7 @@ elif [ "$require_dcomp" -eq 1 ] && command -v dcomp >/dev/null 2>&1; then
     dcomp=$(command -v dcomp)
 fi
 if [ "$require_dcomp" -eq 1 ] && [ -z "$dcomp" ]; then
-    fail "DComp >= 0.1.2 with machine API 1 is required; install it or set CYCLO_DCOMP"
+    fail "DComp >= 0.2.0 with machine API 2 is required; install it or set CYCLO_DCOMP"
 fi
 if [ -n "$dcomp" ]; then
     dcomp=$(CDPATH= cd -- "$(dirname -- "$dcomp")" && pwd)/$(basename -- "$dcomp")
@@ -69,11 +69,11 @@ except json.JSONDecodeError as exc:
     raise SystemExit("DComp version did not return JSON") from exc
 if (
     not isinstance(document, dict)
-    or document.get("api_version") != 1
+    or document.get("api_version") != 2
     or not isinstance(document.get("version"), str)
     or not document["version"]
 ):
-    raise SystemExit(f"DComp >= 0.1.2 with machine API 1 is required, found: {document!r}")
+    raise SystemExit(f"DComp >= 0.2.0 with machine API 2 is required, found: {document!r}")
 match = re.fullmatch(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
@@ -83,9 +83,9 @@ match = re.fullmatch(
 if match is None:
     raise SystemExit(f"DComp returned a non-semantic version: {document['version']!r}")
 core = tuple(int(match.group(index)) for index in range(1, 4))
-if core < (0, 1, 2) or (core == (0, 1, 2) and match.group(4) is not None):
+if core < (0, 2, 0) or (core == (0, 2, 0) and match.group(4) is not None):
     raise SystemExit(
-        f"DComp >= 0.1.2 with machine API 1 is required, found: {document!r}"
+        f"DComp >= 0.2.0 with machine API 2 is required, found: {document!r}"
     )
 PY
     export CYCLO_DCOMP=$dcomp
@@ -123,6 +123,7 @@ cleanup() {
     fi
     if [ -n "$runtime_system" ] && [ -n "$dcomp" ]; then
         "$dcomp" --state-root "$state_root/dcomp" \
+            --runtime-root "$state_root/dcomp-runtime" \
             down "$runtime_system" >/dev/null 2>&1 || true
     fi
     if [ -n "$runtime_volume" ] && command -v docker >/dev/null 2>&1; then
@@ -313,13 +314,13 @@ case $installed_root in
 esac
 
 printf '%s\n' '==> checking wheel-only commands and package resources'
-[ "$("$cyclo" --version)" = "cyclo 0.2.6" ] \
+[ "$("$cyclo" --version)" = "cyclo 0.3.0" ] \
     || fail "installed command reports an unexpected release version"
 "$venv/bin/python" -c '
 from importlib.metadata import distribution
 dist = distribution("cyclo-agent")
 assert dist.metadata["Name"] == "cyclo-agent"
-assert dist.version == "0.2.6"
+assert dist.version == "0.3.0"
 import cyclo
 assert cyclo.__version__ == dist.version
 '

@@ -31,6 +31,7 @@ graft src/cyclo/components/passthrough
 graft src/cyclo/components/pooler
 graft src/cyclo/components/openai
 graft src/cyclo/components/team
+graft src/cyclo/components/vendor/dcomp-component
 prune src/cyclo/components/protocol/component/node_modules
 prune src/cyclo/components/protocol/provider/node_modules
 prune src/cyclo/components/protocol/gateway/node_modules

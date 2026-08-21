@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Version 0.2.0 and later stable releases are supported until superseded by a
+Version 0.3.0 and later stable releases are supported until superseded by a
 newer stable release. Security fixes target the latest stable version; older
 releases may be asked to upgrade instead of receiving a backport.
 
@@ -33,7 +33,7 @@ must use distinct OS or VM domains.
 
 Physical API keys, OAuth access tokens, and refresh tokens exist only in the
 gateway's named Docker volume and gateway process. Cyclo administers them
-through the running gateway's versioned interfaces; it does not mount the
+through the running gateway's versioned REST API; it does not mount the
 credential volume for login, logout, rename, discovery, or usage. Interactive
 login uses a temporary DComp attachment to the gateway's standard streams.
 
@@ -53,16 +53,14 @@ transport failure.
 ## Component and network boundary
 
 Cyclo compiles one DComp system containing the gateway, configured Provider
-components, and desired-running teams. DComp gives each direct interface link a
-private internal Docker network containing only its consumer and producer.
-Components receive endpoint addresses only for declared inputs.
-
-This is a network capability, not a cryptographic identity. Every endpoint on a
-link network is mutually reachable at the network layer. Components must not
-expose unrelated services on their interface listener.
+components, and desired-running teams. DComp gives each component only the
+proxy-owned Unix sockets for its declared inputs and outputs. Components do not
+share link networks or bind private interface listeners; possession of an
+endpoint socket is the private transport capability, not a cryptographic
+identity.
 
 The gateway has external egress for native provider calls and a
-loopback-published port for host Discovery, Usage, and Admin operations. The
+loopback-published REST API for host discovery, usage, and administration. The
 outer Provider has a separate loopback-published port for host catalogue
 operations. Normal teams have external egress and may publish an AgentWS viewer.
 `--offline` removes both direct team egress and viewer publication while
@@ -70,7 +68,7 @@ preserving the private Provider link.
 
 An installed Provider is trusted with every inference request and response
 explicitly routed through it. It does not receive gateway credentials or
-unrelated link networks. Cyclo's transparent Provider transport does not
+unrelated endpoint sockets. Cyclo's transparent Provider transport does not
 provide semantic filtering, per-team quotas, or confidentiality from
 components on the selected path. Add an explicit policy component or use a
 separate Cyclo runtime when those controls are required.
@@ -143,9 +141,10 @@ privileges before AgentWS starts.
 ## State and runtime boundaries
 
 Cyclo owns domain intent, AgentWS queues, Pi state, and generated system files.
-DComp owns lifecycle state below `STATE_ROOT/dcomp` and Docker object
-reconciliation. Cyclo communicates with DComp only through machine API version
-1 and never parses DComp-owned files.
+DComp owns lifecycle state below `STATE_ROOT/dcomp`, proxy runtime data below
+`STATE_ROOT/dcomp-runtime`, and Docker object reconciliation. Cyclo communicates
+with DComp only through machine API version 2 and never parses DComp-owned
+files.
 
 The first operation that needs Docker binds a runtime to one canonical
 local Unix socket. Later attempts to select another endpoint fail. Remote

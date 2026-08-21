@@ -12,7 +12,7 @@ Cyclo turns four kinds of operator-owned input into a running agentic system:
 Cyclo is a host CLI and compiler. It is not a daemon, proxy, scheduler, or
 long-lived component lifecycle engine. DComp is the sole lifecycle engine for
 the deployed system: it validates and reconciles its Docker components, direct
-interface links, networks, volumes, and interrupted operations. Cyclo owns a
+interface links, egress networks, volumes, and interrupted operations. Cyclo owns a
 separate, non-durable runtime-tool boundary for confined AgentWS task
 administration.
 
@@ -35,16 +35,23 @@ is added only when `host.conf` contains `component openai`. Cyclo then links
 its Provider input to the outer Provider and explicitly publishes its HTTP port
 on the configured host IPv4 address, which defaults to loopback.
 
+This is an intermediate boundary: the gateway still contains the native
+multi-provider registry, login flows, and outbound provider calls. Those can
+later move into a dedicated provider-facing component without turning its host
+or upstream HTTP APIs into DComp interfaces; its private graph surface would
+remain the Provider contract.
+
 The host also runs two short-lived programs:
 
 | Program | Responsibility |
 | --- | --- |
-| `cyclo` | Parse domain configuration, build images, persist instance intent, compile the global DComp system, and call component interfaces |
+| `cyclo` | Parse domain configuration, build images, persist instance intent, compile the global DComp system, and call component-owned REST APIs |
 | `dcomp` | Validate and apply that system, own Docker lifecycle state, report component/network status, recover interrupted operations |
 
 DComp is an external executable. Cyclo discovers it through `CYCLO_DCOMP` or
-`PATH`, requires DComp 0.1.2 or newer with machine API version 1, and gives it
-`STATE_ROOT/dcomp` as its runtime-specific state directory.
+`PATH`, requires DComp 0.2.0 or newer with machine API version 2, and gives it
+`STATE_ROOT/dcomp` for durable state plus `STATE_ROOT/dcomp-runtime` for its
+transient per-system proxy sockets.
 Docker resource names owned by DComp are opaque to Cyclo. Administrative code
 resolves the gateway's declared `credentials` volume through `dcomp volume
 --json` only for explicit store destruction; ordinary gateway administration
@@ -65,31 +72,25 @@ independent component containers, queues, Pi state, project mounts, and
 dashboard ports.
 
 ```text
-                           host loopback
-                                │
-                         model discovery
-                                │
-                                v
-┌─────────────┐   private   ┌──────────┐   private   ┌──────────┐
-│   gateway   │────────────>│ provider │────────────>│ provider │
-│ credentials │    link     │    A     │    link     │ outer    │
-└─────────────┘              └──────────┘              └────┬─────┘
-                                                           │
-                          ┌────────────────────────────────┼──────────────┐
-                          │ one private link/team           │              │
-                          v                                 v              v
-                     ┌────────┐                        ┌────────┐    ┌──────────┐
-                     │ team 1 │                        │ team 2 │    │ OpenAI   │
-                     └────────┘                        └────────┘    │ HTTP edge│
-                                                                  └────┬─────┘
-                                                                       │
-                                                    configured IPv4:port
-                                                   (127.0.0.1:8080 default)
+host CLI ── gateway REST ───────────────────────> gateway
+host CLI ── outer catalogue REST ───────────────────────────────> outer
+
+gateway <── private Provider RPC ── provider A <── private RPC ── outer
+                                                                  ^
+                                                                  │ private RPC
+                                               ┌──────────────────┼──────────┐
+                                               │                  │          │
+                                             team 1             team 2    OpenAI edge
+                                                                            ^
+                                                                            │
+external OpenAI client ── configured HTTP publication ──────────────────────┘
 ```
 
-Arrows represent interface address bindings, not lifecycle dependencies.
-DComp permits fan-out and cycles. Cyclo does not infer a startup order or route
-from graph shape.
+The private arrows point from a Provider client to the component implementing
+the linked Provider output; they are not lifecycle dependencies. DComp permits
+fan-out and cycles. Cyclo does not infer startup order from graph shape. The
+REST arrows are independent host publications and are absent from the DComp
+interface declarations.
 
 ## Configuration layers
 
@@ -145,10 +146,15 @@ input cyclo.provider.v1.Provider upstream
 output cyclo.provider.v1.Provider provider
 ```
 
-The descriptor declares nominal protobuf service identities and local endpoint
+The descriptor declares private nominal protobuf service identities and local endpoint
 names. Cyclo requires each provider to expose exactly one
 `cyclo.provider.v1.Provider` output. DComp validates the generated system
 against the same endpoint contract.
+
+Independently of those graph interfaces, every Provider that may be outer must
+serve a host API on container port 8080 with `GET /health` and
+`GET /v1/models`. A custom Provider owns that API just as the built-in gateway,
+passthrough, and pooler do; DComp interface declarations do not create it.
 
 If the source contains a `Dockerfile`, Cyclo builds it. `context=PATH` may
 select a containing build context; otherwise the source directory is the
@@ -222,39 +228,44 @@ Every Cyclo application interface is identified by a fully qualified protobuf
 service name. DComp checks nominal equality between linked input and output
 declarations. It does not inspect protobuf descriptors or application payloads.
 
-Cyclo's built-in components use ConnectRPC over HTTP/1.1 TCP and listen on
-`0.0.0.0:50051`. For a link such as:
+Cyclo's built-in components use ConnectRPC over HTTP/1.1 on DComp 0.2 Unix
+sockets. For a link such as:
 
 ```text
 link policy.upstream trace.provider
 ```
 
-DComp creates a private internal Docker network containing those two
-components and injects:
+DComp's per-system proxy creates one input socket for the consumer and one
+output socket for the producer. It injects targets such as:
 
 ```text
-DCOMP_LINK_UPSTREAM=dns:///trace:50051
+DCOMP_IN_UPSTREAM=unix:///run/dcomp/in/upstream
+DCOMP_OUT_PROVIDER=unix:///run/dcomp/out/provider
 ```
 
-Each direct link has its own network. A consumer receives only targets for its
-declared inputs. No service registry, proxy, sidecar, bearer token, credential
-file, or Docker socket is needed.
+Cyclo uses `@dcomp/component` to place ConnectRPC clients on input sockets and
+feed output connections into native Node HTTP servers. Components do not bind
+a TCP port for private interfaces. A consumer receives only its declared input
+sockets; DComp's host proxy performs the pairing without joining component
+network namespaces.
 
 External routing is explicit:
 
 - the gateway has egress for native provider calls;
-- the gateway has a dynamic loopback publication for host-side Discovery,
-  Usage, and Admin calls;
+- the gateway has a dynamic loopback publication of its REST API on container
+  port 8080 for health, models, discovery, usage, and account administration;
 - the outer Provider has an externally routed base network because Cyclo
-  publishes its Provider port on a dynamic loopback port for host-side calls;
+  publishes its REST API on container port 8080 to a dynamic loopback port for
+  host-side model discovery;
 - a normal team has egress and may publish its AgentWS viewer;
 - `--offline` removes team egress and viewer publication while preserving its
   private Provider link; and
 - non-outer intermediate providers have no external base network unless the
   generated system explicitly grants one.
 
-Host-side gateway and Provider clients accept only `127.0.0.1` and obtain their
-current dynamic ports from DComp status.
+Host-side gateway and Provider clients use JSON REST only, accept only
+`127.0.0.1`, and obtain their current dynamic ports from DComp status. They
+never call the private ConnectRPC interfaces.
 
 ## Provider data plane
 
@@ -369,15 +380,15 @@ operations are:
 - `repair`: apply the current host configuration and persisted instance intent,
   running the required host Docker builds and resuming interrupted DComp work;
 - `models`: apply the system and query the outer Provider catalogue; and
-- `gateway providers/usage`: call read-only interfaces on the running gateway;
+- `gateway providers/usage`: call read-only REST routes on the running gateway;
 - `gateway login`: attach the terminal fd 0/1/2 streams to the running gateway
-  while calling its Admin.Login interface; and
-- `gateway logout/rename`: call unary Admin operations on the running gateway.
+  while its `POST /v1/login` REST request is active; and
+- `gateway logout/rename`: call administrative REST routes on the running gateway.
   Cyclo holds the runtime operation lock from dynamic-port resolution through
   the response, preventing a concurrent Cyclo lifecycle command from replacing
   that gateway generation. These commands do not reconcile or restart
-  components. All Admin operations are serialized inside the gateway; logout is
-  local removal rather than provider-side revocation.
+  components. All credential mutations are serialized inside the gateway;
+  logout is local removal rather than provider-side revocation.
 
 `ps`, `inspect`, `logs`, generic component inspection/restart,
 `providers status`, `gateway status`, `doctor`, and the fleet dashboard inspect
@@ -407,7 +418,7 @@ Cyclo enforces these boundaries before emitting DComp binds:
 - initial launch rechecks bind-source device/inode identity after validation;
 - every later apply revalidates persisted mount authority;
 - team containers receive no Docker socket or gateway volume;
-- provider links are private networks with only their two endpoints;
+- provider links are private DComp socket capabilities;
 - the bundled OpenAI edge defaults to host loopback and requires an explicit
   `host.conf` setting for a wider bind; and
 - credentials remain in the gateway volume.
@@ -426,8 +437,8 @@ The fleet and AgentWS dashboards are unauthenticated. Their default bind is
 loopback. A non-loopback deployment must use a trusted network boundary or
 authenticated reverse proxy.
 
-The gateway's host-side Discovery, Usage, and Admin endpoint is likewise
-loopback-only and has no per-request authentication. Local processes able to
+The gateway's host-side REST API is likewise loopback-only and has no
+per-request authentication. Local processes able to
 reach that dynamic port are within the host administration boundary. Team
 containers do not share the host loopback namespace.
 

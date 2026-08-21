@@ -31,6 +31,9 @@ NODE_LOCK_PATHS = (
     Path("src/cyclo/components/protocol/gateway/package-lock.json"),
     Path("src/cyclo/components/team/package-lock.json"),
 )
+VENDORED_NODE_MANIFEST_PATHS = (
+    Path("src/cyclo/components/vendor/dcomp-component/package.json"),
+)
 
 
 def fail(message: str) -> "NoReturn":
@@ -165,8 +168,44 @@ def locked_node_packages() -> list[dict[str, object]]:
                     "license": entry.get("license", "NOASSERTION"),
                     "resolved": entry.get("resolved", "NOASSERTION"),
                     "integrity": entry.get("integrity"),
+                    "comment": f"Locked dependency in {relative_lock_path.as_posix()}",
                 }
             )
+    return packages
+
+
+def vendored_node_packages() -> list[dict[str, object]]:
+    packages: list[dict[str, object]] = []
+    for relative_manifest_path in VENDORED_NODE_MANIFEST_PATHS:
+        manifest_path = ROOT / relative_manifest_path
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            fail(f"cannot read vendored package manifest {relative_manifest_path}: {exc}")
+        name = manifest.get("name")
+        version = manifest.get("version")
+        license_name = manifest.get("license", "NOASSERTION")
+        if not isinstance(name, str) or not name:
+            fail(f"vendored package name is missing in {relative_manifest_path}")
+        if not isinstance(version, str) or not version:
+            fail(f"vendored package version is missing in {relative_manifest_path}")
+        if not isinstance(license_name, str) or not license_name:
+            fail(f"vendored package license is invalid in {relative_manifest_path}")
+        packages.append(
+            {
+                "context": "vendor",
+                "lockfile": relative_manifest_path.as_posix(),
+                "name": name,
+                "version": version,
+                "license": license_name,
+                "resolved": "NOASSERTION",
+                "integrity": None,
+                "comment": (
+                    "Vendored dependency declared in "
+                    f"{relative_manifest_path.as_posix()}"
+                ),
+            }
+        )
     return packages
 
 
@@ -205,7 +244,8 @@ def make_spdx(
             "relatedSpdxElement": root_id,
         }
     ]
-    for index, dependency in enumerate(locked_node_packages(), start=1):
+    dependencies = [*locked_node_packages(), *vendored_node_packages()]
+    for index, dependency in enumerate(dependencies, start=1):
         dep_id = spdx_id("npm", str(dependency["name"]), str(dependency["version"]), index)
         package: dict[str, object] = {
             "SPDXID": dep_id,
@@ -217,7 +257,7 @@ def make_spdx(
             "licenseDeclared": dependency["license"],
             "copyrightText": "NOASSERTION",
             "primaryPackagePurpose": "LIBRARY",
-            "comment": f"Locked dependency in {dependency['lockfile']}",
+            "comment": dependency["comment"],
             "externalRefs": [
                 {
                     "referenceCategory": "PACKAGE-MANAGER",

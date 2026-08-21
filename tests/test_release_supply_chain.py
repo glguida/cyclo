@@ -208,6 +208,24 @@ def test_local_protocol_dependencies_match_source_and_image_layouts() -> None:
     assert "protocol/gateway/package.json" in gateway_dockerfile
     assert "./protocol/gateway/" in gateway_dockerfile
 
+    sdk = COMPONENTS / "vendor" / "dcomp-component"
+    sdk_package = json.loads((sdk / "package.json").read_text(encoding="utf-8"))
+    component_package = json.loads(
+        (COMPONENTS / "protocol" / "component" / "package.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert sdk_package["name"] == "@dcomp/component"
+    assert sdk_package["version"] == "0.2.0"
+    assert sdk_package["license"] == "MIT"
+    assert (sdk / "LICENSE").is_file()
+    assert component_package["dependencies"]["@dcomp/component"] == (
+        "file:../../vendor/dcomp-component"
+    )
+    for name in ("gateway", "passthrough", "pooler", "openai", "team"):
+        dockerfile = (COMPONENTS / name / "Dockerfile").read_text(encoding="utf-8")
+        assert "vendor/dcomp-component" in dockerfile
+
 
 def test_workflow_actions_are_pinned_to_full_commits() -> None:
     workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
@@ -376,7 +394,7 @@ def test_release_tooling_is_hash_locked_and_git_remote_free() -> None:
         ROOT / "tools" / "runtime-write-acceptance"
     ).read_text(encoding="utf-8")
     assert "CYCLO_RELEASE_REQUIRE_DCOMP=1" in release
-    assert "DComp >= 0.1.2 with machine API 1 is required" in release
+    assert "DComp >= 0.2.0 with machine API 2 is required" in release
     assert 'CYCLO_RELEASE_REQUIRE_DCOMP: "0"' in workflow
     assert "node --test tests/*.mjs" in release
     team_install = (

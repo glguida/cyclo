@@ -2,6 +2,19 @@
 
 All notable changes to Cyclo are documented in this file.
 
+## [0.3.0] - 2026-08-21
+
+Cyclo 0.3 is a fresh-install compatibility boundary. It requires DComp 0.2
+and machine API 2; Cyclo 0.2/DComp 0.1 deployments and their component wire
+contract must be shut down with the old binaries before installing this
+release.
+
+- Port the component runtime to DComp 0.2 and machine API 2, using the official
+  Node component SDK for private Provider links over proxy-owned Unix sockets.
+- Separate host communication from DComp interfaces: the gateway and outer
+  Provider now own loopback-published REST APIs, while OpenAI and AgentWS retain
+  their independent external HTTP contracts.
+
 ## [0.2.6] - 2026-08-12
 
 Cyclo 0.2.6 moves gateway discovery and credential administration onto

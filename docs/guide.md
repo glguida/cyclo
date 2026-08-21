@@ -3,7 +3,7 @@
 ## 1. Install
 
 Cyclo requires Linux, Python 3.10 or newer, Git, a local Docker Engine, and
-DComp 0.1.2 or newer whose machine API is version 1.
+DComp 0.2.0 or newer whose machine API is version 2.
 
 Install DComp on `PATH`, or point Cyclo at an executable:
 
@@ -12,10 +12,14 @@ export CYCLO_DCOMP=/opt/dcomp/bin/dcomp
 "$CYCLO_DCOMP" version --json
 ```
 
-The response must contain a semantic `"version"` of at least `"0.1.2"` and
-`"api_version":1`. Cyclo checks both before creating runtime state or building
+The response must contain a semantic `"version"` of at least `"0.2.0"` and
+`"api_version":2`. Cyclo checks both before creating runtime state or building
 images in every new operational client session; it does not parse DComp's
 terminal output.
+
+When upgrading an existing runtime from DComp 0.1, run `cyclo shutdown` with
+the old Cyclo and DComp binaries first. DComp 0.2 deliberately rejects the old
+active deployment and component wire contract.
 
 Install Cyclo itself on the host:
 
@@ -92,7 +96,8 @@ a different state root, gateway credential volume, and set of logins. Several
 Cyclo runtimes may share one trusted Docker host when each uses a different
 state root.
 
-Cyclo 0.2 does not migrate Cyclo 0.1 state. Start with a fresh state root.
+Cyclo 0.3 does not migrate Cyclo 0.2/DComp 0.1 runtime state. Start with a
+fresh state root.
 
 ## 3. Configure the gateway
 
@@ -219,6 +224,9 @@ Rules:
   or shell evaluation.
 - The last provider line selects the outer Provider used by teams and host
   catalogue calls.
+- Every Provider image that may be outer must independently serve
+  `GET /health` and `GET /v1/models` on container port 8080. These REST routes
+  are not DComp component interfaces.
 
 Example descriptor:
 
@@ -605,6 +613,7 @@ A default shared runtime contains `/etc/cyclo/host.conf` plus:
     system.dcomp
     descriptors/
   dcomp/
+  dcomp-runtime/
 ```
 
 State-root ownership, modes, groups, ACLs, and resulting access are controlled
@@ -615,10 +624,11 @@ state roots each contain their own `host.conf`; only the default runtime reads
 
 Cyclo owns instance intent, queue state, Pi state, image construction, the
 generated system definition, and confined AgentWS task tools. DComp owns the
-contents of `dcomp/`, all deployed component/network/volume lifecycle state,
-and attachment of a host terminal to a verified running component. Cyclo never
-reads DComp-owned files; it requires DComp 0.1.2 or newer with machine API
-version 1. The gateway owns credentials, Pi's dynamic model cache, and usage in
+contents of `dcomp/`, transient proxy state in `dcomp-runtime/`, all deployed
+component/network/volume lifecycle state, and attachment of a host terminal to
+a verified running component. Cyclo never
+reads DComp-owned files; it requires DComp 0.2.0 or newer with machine API
+version 2. The gateway owns credentials, Pi's dynamic model cache, and usage in
 its named Docker volume.
 
 When one command changes several instances, Cyclo journals the complete cohort
@@ -643,7 +653,7 @@ Cyclo rejects:
 - team image execution as host root.
 
 Team containers never receive the Docker socket or gateway credential volume.
-Provider links are private DComp networks. This isolation does not make
+Provider links are private DComp proxy sockets. This isolation does not make
 readable project data confidential from a normal network-enabled team or from
 the external model service. Use `--offline`, separate projects or Cyclo
 runtimes, or explicit policy components according to the deployment threat

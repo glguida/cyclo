@@ -122,8 +122,11 @@ recorded team generation is updated only by a later `cyclo refresh`.
 The Provider adapter obtains its endpoint from the DComp input:
 
 ```text
-DCOMP_LINK_PROVIDER=dns:///OUTER_COMPONENT:50051
+DCOMP_IN_PROVIDER=unix:///run/dcomp/in/provider
 ```
+
+The adapter passes that input name to the DComp 0.2 Node SDK; it does not
+discover or open a component TCP port.
 
 Agents and role files should use Pi normally; they do not need to handle this
 environment variable or know the provider topology.

@@ -1,8 +1,8 @@
-# Cyclo 0.2 system engineering specification
+# Cyclo 0.3 system engineering specification
 
 ## 1. Status and scope
 
-This document specifies the Cyclo 0.2 host architecture and its contract with
+This document specifies the Cyclo 0.3 host architecture and its contract with
 DComp, Docker, gateway/provider components, team repositories, and project
 definitions.
 
@@ -17,9 +17,9 @@ The specification covers:
 - team execution and mount policy; and
 - operator-visible health.
 
-Cyclo 0.2 is a fresh-install boundary. A conforming implementation MUST reject
-state whose schema belongs to the pre-DComp lifecycle rather than silently
-adopting it.
+Cyclo 0.3 is a fresh-install boundary. A conforming implementation MUST reject
+Cyclo 0.2/DComp 0.1 runtime state and resources rather than silently adopting
+an incompatible component wire contract.
 
 The terms MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are normative.
 
@@ -195,8 +195,8 @@ Before stateful use, Cyclo MUST execute:
 dcomp version --json
 ```
 
-and require semantic version 0.1.2 or newer and machine `api_version` 1. A
-prerelease of 0.1.2 does not satisfy the minimum. This check MUST complete
+and require semantic version 0.2.0 or newer and machine `api_version` 2. A
+prerelease of 0.2.0 does not satisfy the minimum. This check MUST complete
 before Cyclo creates runtime state, builds images, or publishes a generated
 system. Cyclo MUST NOT parse human-readable DComp output.
 
@@ -204,6 +204,7 @@ All stateful calls MUST include:
 
 ```text
 --state-root STATE_ROOT/dcomp
+--runtime-root STATE_ROOT/dcomp-runtime
 ```
 
 Cyclo MUST resolve a DComp-owned volume only through:
@@ -212,8 +213,8 @@ Cyclo MUST resolve a DComp-owned volume only through:
 dcomp volume --json SYSTEM COMPONENT LOGICAL_NAME
 ```
 
-Machine API 1 MUST return exactly `api_version`, `system`, `component`,
-`logical_name`, and `name`. Cyclo MUST require API version 1, require all three
+Machine API 2 MUST return exactly `api_version`, `system`, `component`,
+`logical_name`, and `name`. Cyclo MUST require API version 2, require all three
 logical identifiers to match the request, and treat the returned nonempty
 `name` as opaque. A nonzero exit or malformed response MUST fail the operation.
 Cyclo MUST NOT reproduce DComp's physical resource-naming rules.
@@ -241,6 +242,17 @@ MUST be fully qualified protobuf service identities.
 
 Cyclo MUST require exactly one output whose service is
 `cyclo.provider.v1.Provider`. Other inputs and outputs MAY be declared.
+
+Every Provider image that can be selected as the outer Provider MUST
+independently listen on container port 8080 and implement this host REST API:
+
+```text
+GET /health
+GET /v1/models
+```
+
+That HTTP API MUST NOT expose inference and MUST NOT be declared as a DComp
+component interface.
 
 ### 5.2 Host component configuration
 
@@ -480,10 +492,9 @@ Cyclo MUST emit:
 - one component for each standalone `host.conf` component; and
 - one stable generated component name for each running instance.
 
-The gateway MUST expose `cyclo.component.v1.Component`,
-`cyclo.gateway.v1.Discovery`, `cyclo.gateway.v1.Usage`,
-`cyclo.gateway.v1.Admin`, and `cyclo.provider.v1.Provider`, and mount one DComp
-named volume at `/var/lib/cyclo-gateway`.
+The gateway MUST expose only `cyclo.provider.v1.Provider` as a DComp output,
+mount one DComp named volume at `/var/lib/cyclo-gateway`, and independently
+serve its host REST API on container port 8080.
 
 Every team MUST declare one Provider input named `provider` and link it to the
 outer Provider.
@@ -555,25 +566,29 @@ expired.
 
 ### 8.1 DComp links
 
-Each direct input link MUST produce a private internal network containing its
-consumer and producer. DComp MUST inject the producer address as:
+Each direct input link MUST be realized by the DComp 0.2 per-system proxy.
+DComp MUST inject canonical Unix targets for the consumer input and producer
+output as:
 
 ```text
-DCOMP_LINK_<INPUT>=dns:///PRODUCER:50051
+DCOMP_IN_<INPUT>=unix:///run/dcomp/in/INPUT
+DCOMP_OUT_<OUTPUT>=unix:///run/dcomp/out/OUTPUT
 ```
 
-Cyclo components MUST listen on `0.0.0.0:50051` for their declared ConnectRPC
-interfaces.
+Cyclo's Node components MUST use `@dcomp/component` to create ConnectRPC input
+transports and to feed output connections into their native HTTP server. They
+MUST NOT open a TCP listener for declared private interfaces.
 
-The link is a network capability, not a one-way firewall or cryptographic
-principal. Both attached containers are network peers.
+The link sockets are capabilities, not cryptographic principals. The DComp
+proxy is part of the component data path and MUST not receive application
+credentials from Cyclo.
 
 ### 8.2 Egress and publication
 
 Cyclo MUST grant:
 
-- gateway egress plus a dynamic `127.0.0.1:0 -> 50051` publication;
-- outer-Provider egress plus a dynamic `127.0.0.1:0 -> 50051` publication;
+- gateway egress plus a dynamic `127.0.0.1:0 -> 8080` REST publication;
+- outer-Provider egress plus a dynamic `127.0.0.1:0 -> 8080` REST publication;
 - configured OpenAI-edge egress plus its fixed
   `IPV4:PORT -> 8080` publication, defaulting to `127.0.0.1:8080 -> 8080`;
 - normal-team egress plus a configured host publication to container port
@@ -585,8 +600,9 @@ The private team-to-Provider link MUST remain present in offline mode.
 Non-outer intermediate Providers MUST not receive an external base route from
 Cyclo.
 
-Host Gateway and Provider clients MUST call only `127.0.0.1` and MUST discover
-the current dynamic ports from DComp status.
+Host Gateway and Provider clients MUST use only the independent JSON REST APIs,
+call only `127.0.0.1`, and discover the current dynamic ports from DComp
+status. They MUST NOT call a private protobuf interface.
 
 ### 8.3 Component standard I/O attachment
 
@@ -606,9 +622,10 @@ replace the component.
 Every image MUST define a meaningful OCI health check. DComp reports Docker's
 container and health states; it does not mandate a health wire protocol.
 
-Cyclo's built-in components MAY expose
-`cyclo.component.v1.Component.Health` and use it from their OCI health check.
-External components MAY implement a different bounded local probe.
+Cyclo's built-in gateway and Provider components MUST use their independent
+`GET /health` route from the OCI health check. External components MAY
+implement a different bounded local probe when they can never be selected as
+outer.
 
 Cyclo considers a component ready only when DComp reports it running and
 healthy.
@@ -662,32 +679,36 @@ DComp system non-operational.
 The long-running gateway is an ordinary DComp component. Only DComp may create,
 replace, restart, or remove that service container.
 
-### 10.2 Interfaces
+### 10.2 Host REST API
 
-The running gateway MUST implement these `cyclo.gateway.v1` interfaces:
+The running gateway MUST implement these routes independently of its private
+Provider interface:
 
-- `Discovery.ListProviders`, a read-only description of supported login
-  providers and authentication methods;
-- `Usage.GetUsage`, a read-only aggregate of the private usage ledger; and
-- `Admin.Login`, `Admin.Logout`, and `Admin.Rename`, which own all account
-  mutation.
+- `GET /health` and `GET /v1/models`;
+- `GET /v1/providers`, a read-only description of supported login providers
+  and authentication methods;
+- `GET /v1/usage`, a read-only aggregate of the private usage ledger; and
+- `POST /v1/login`, `POST /v1/logout`, and `POST /v1/rename`, which own all
+  account mutation.
 
-Cyclo MUST call those interfaces through the gateway's dynamic loopback
-publication. These calls MUST require an already applied, running, healthy
+Cyclo MUST call those routes through the gateway's dynamic loopback
+publication. The JSON contract MUST be versioned independently of the private
+protobuf component interfaces. These calls MUST require an already applied, running, healthy
 gateway. They MUST NOT build images, apply or repair the DComp system, mount the
 credential volume on the host, launch another container, or restart the gateway.
 
 ### 10.3 Concurrency
 
-The gateway MUST serialize Admin Login, Logout, and Rename operations with each
-other. Interactive Admin work MUST NOT block Provider `ListModels` or `Infer`,
-Discovery, or Usage. Those read paths MUST use the current immutable in-process
-catalogue snapshot. A successful Admin operation MUST reload and atomically
+The gateway MUST serialize login, logout, and rename operations with each
+other. Interactive administration MUST NOT block Provider `ListModels` or
+`Infer`, model/provider discovery, or usage. Those read paths MUST use the
+current immutable in-process catalogue snapshot. A successful account
+operation MUST reload and atomically
 replace that snapshot before returning; an `Infer` already in progress MAY
 finish through the route it captured from the prior snapshot.
 
 The gateway MUST atomically replace only the selected account in `auth.json`
-and reload the in-process catalogue before the Admin response. It MUST leave
+and reload the in-process catalogue before the HTTP response. It MUST leave
 unrelated credentials and `usage.jsonl` unchanged. Pi-owned dynamic model
 catalogues MAY be persisted in a separate private account-scoped cache; its
 entry MUST follow account rename/logout. Rename MUST preserve the credential's
@@ -702,32 +723,33 @@ active.
 
 ### 10.4 Login standard I/O
 
-For Login, Cyclo MUST start a DComp standard-I/O attachment to the running
+For login, Cyclo MUST start a DComp standard-I/O attachment to the running
 gateway, wait until that attachment is established, and then invoke
-`Admin.Login`. The RPC lifetime defines the interactive operation boundary.
+`POST /v1/login`. The HTTP request lifetime defines the interactive operation
+boundary.
 The gateway reads prompts or secrets from its fd 0 and writes the interactive
 display to fd 1; fd 2 remains a distinct error stream. Cyclo MUST retain the
-attachment until the RPC completes and then detach without stopping the
+attachment until the HTTP request completes and then detach without stopping the
 component.
 
 An API key supplied through a named environment variable MUST travel to the
 gateway through attached stdin and MUST NOT appear in Docker arguments, DComp
-arguments, or gateway RPC fields. Pre-supplied and piped keys MUST be consumed
+arguments, or gateway HTTP fields. Pre-supplied and piped keys MUST be consumed
 silently as one line. Terminal API-key setup MUST pass provider-owned prompts
 through attached standard I/O and MAY include selections and non-secret
 configuration fields in addition to hidden secret input.
-An unspecified Login authentication method MUST select OAuth when the provider
+An unspecified login authentication method MUST select OAuth when the provider
 offers it and otherwise select its native API-key or ambient-credential method.
-The Login response MUST report the concrete method selected.
+The login response MUST report the concrete method selected.
 Authentication choices that depend on host files or environment not exposed to
 the gateway MUST NOT be offered. The default gateway therefore omits Bedrock
 AWS-profile and credential-chain choices and Google Vertex ADC and
 service-account-file choices while retaining their self-contained key/token
 methods.
-Logout and Rename are unary Admin calls and MUST NOT require a standard-I/O
+Logout and rename are ordinary HTTP calls and MUST NOT require a standard-I/O
 attachment. Cyclo MUST hold the selected runtime's operation lock from endpoint
-resolution through the Admin response so a concurrent Cyclo lifecycle command
-cannot replace the gateway generation during either mutation.
+resolution through the HTTP response so a concurrent Cyclo lifecycle command
+cannot replace the gateway generation during a mutation.
 
 ### 10.5 Store destruction
 
@@ -994,10 +1016,11 @@ Restart MUST NOT create a parallel container lifecycle path.
 
 ### 15.1 DComp status contract
 
-Cyclo MUST request `dcomp status --json NAME`. Machine API 1 returns the system
+Cyclo MUST request `dcomp status --json NAME`. Machine API 2 returns the system
 name, desired/applied state, operational flag, digest, pending operation,
-network diagnostics, component state, Docker health, exit code, problems, and
-effective published ports.
+per-system proxy identity/readiness/counts, egress-network diagnostics,
+component state, Docker health, exit code, problems, effective published ports,
+and optional retiring component/network records.
 
 DComp exit status 0 MUST correspond to `operational=true`; exit status 1 MUST
 correspond to `operational=false`. Cyclo MUST reject a disagreement or malformed
@@ -1087,7 +1110,7 @@ credential volume.
 
 ## 17. Required security invariants
 
-A conforming Cyclo 0.2 runtime MUST preserve all of these:
+A conforming Cyclo 0.3 runtime MUST preserve all of these:
 
 1. Only the gateway component can mount the credential volume.
 2. No runtime component receives the Docker socket.
@@ -1097,7 +1120,8 @@ A conforming Cyclo 0.2 runtime MUST preserve all of these:
    link.
 5. A Provider receives only its image policy, declared volumes, egress policy,
    and declared links.
-6. Host-side Gateway and Provider RPC is loopback-only.
+6. Host-side Gateway and Provider REST is loopback-only and independent of
+   private component interfaces.
 7. Every DComp runtime image is addressed by immutable ID.
 8. Running team workloads as host root is rejected.
 9. Protected and overlapping bind sources are rejected.
@@ -1179,14 +1203,14 @@ A release implementation SHOULD demonstrate:
 - forget requires stopped intent and exact confirmation;
 - a killed standard-I/O attachment leaves the gateway component running and
   does not delete credentials; and
-- concurrent Admin mutations serialize while gateway reads continue against a
+- concurrent credential mutations serialize while gateway reads continue against a
   complete catalogue snapshot.
 
 ### 18.6 Security
 
 - team and intermediate Provider containers cannot see the credential volume;
 - no component has the Docker socket;
-- link networks contain only their declared endpoints;
+- private Provider links are reachable only through their DComp sockets;
 - host Gateway and Provider publication is loopback-only;
 - OpenAI-edge HTTP publication defaults to loopback and any wider bind requires
   explicit host configuration;
