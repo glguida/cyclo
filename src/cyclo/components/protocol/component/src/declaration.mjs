@@ -66,13 +66,6 @@ export function parseDeclaration(text, { source = "component.conf" } = {}) {
   if (declaration.name === undefined) {
     throw new DeclarationError(source, 1, "missing component declaration");
   }
-  if (!provided.has(COMPONENT_INTERFACE)) {
-    throw new DeclarationError(
-      source,
-      1,
-      `every component must provide ${COMPONENT_INTERFACE}`,
-    );
-  }
   return declaration;
 }
 

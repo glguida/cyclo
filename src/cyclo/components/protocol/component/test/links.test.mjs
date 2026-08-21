@@ -1,46 +1,43 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {
-  LOCAL_COMPONENT_TARGET,
-  dcompLink,
-} from "../src/links.mjs";
-import { createDockerTransport, parseDockerTarget } from "../src/transport.mjs";
+import { inputEnv, inputHttpOptions, inputPath } from "@dcomp/component";
 
-test("component targets use the fixed listener and DComp link variables", () => {
-  assert.equal(LOCAL_COMPONENT_TARGET, "dns:///127.0.0.1:50051");
-  assert.equal(
-    dcompLink("upstream", { DCOMP_LINK_UPSTREAM: "dns:///source:50051" }),
-    "dns:///source:50051",
-  );
-  assert.equal(
-    dcompLink("model-pool", { DCOMP_LINK_MODEL_POOL: "dns:///pool:50051" }),
-    "dns:///pool:50051",
-  );
+import { createDCompTransport } from "../src/transport.mjs";
+
+test("component inputs use the DComp 0.2 SDK environment", () => {
+  const env = {
+    DCOMP_IN_UPSTREAM: "unix:///run/dcomp/in/upstream",
+    DCOMP_IN_MODEL_POOL: "unix:///run/dcomp/in/model-pool",
+  };
+  assert.equal(inputEnv("upstream"), "DCOMP_IN_UPSTREAM");
+  assert.equal(inputPath("model-pool", env), "/run/dcomp/in/model-pool");
+  assert.deepEqual(inputHttpOptions("upstream", env), {
+    socketPath: "/run/dcomp/in/upstream",
+  });
+  const transport = createDCompTransport("upstream", env);
+  assert.equal(typeof transport.unary, "function");
+  assert.equal(typeof transport.stream, "function");
 });
 
-test("component binding names and targets fail closed", () => {
+test("component input names and Unix targets fail closed", () => {
   for (const name of ["", "UPSTREAM", "../upstream", "up_stream"]) {
-    assert.throws(() => dcompLink(name, {}), /input name is invalid/u);
+    assert.throws(() => createDCompTransport(name, {}), /interface name/u);
   }
-  assert.throws(() => dcompLink("upstream", {}), /DCOMP_LINK_UPSTREAM is required/u);
+  assert.throws(
+    () => createDCompTransport("upstream", {}),
+    /DCOMP_IN_UPSTREAM is empty/u,
+  );
   for (const value of [
     "",
-    " dns:///upstream:50051",
-    "dns://upstream:50051",
-    "dns:///upstream",
-    "dns:///upstream:0",
-    "dns:///upstream:65536",
-    "dns:///user@upstream:50051",
-    "https://upstream:50051",
+    " unix:///run/dcomp/in/upstream",
+    "unix://host/run/dcomp/in/upstream",
+    "unix:///run/dcomp/../upstream.sock",
+    "https://component.invalid/upstream",
   ]) {
     assert.throws(
-      () => createDockerTransport(value),
-      /DComp target/u,
+      () => createDCompTransport("upstream", { DCOMP_IN_UPSTREAM: value }),
+      /DCOMP_IN_UPSTREAM/u,
     );
   }
-  assert.deepEqual(parseDockerTarget("dns:///provider-1:50051"), {
-    host: "provider-1",
-    port: 50051,
-  });
 });

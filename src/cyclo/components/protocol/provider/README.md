@@ -2,7 +2,7 @@
 
 `@cyclo/provider` defines the interface between Cyclo model components. It has
 a typed control plane and an opaque inference data plane. ConnectRPC carries
-both over HTTP/1.1 TCP on DComp's private link networks.
+both over HTTP/1.1 through DComp 0.2's private Unix-socket proxy.
 
 ```proto
 service Provider {
@@ -69,14 +69,19 @@ An intermediate component declares its graph edges in `component.conf`:
 
 ```text
 component passthrough
-provide cyclo.component.v1.Component
 provide cyclo.provider.v1.Provider
 require upstream cyclo.provider.v1.Provider
 ```
 
-DComp exposes the selected upstream as
-`DCOMP_LINK_UPSTREAM=dns:///provider:50051`. The interface package knows
+DComp exposes the selected upstream as a `DCOMP_IN_UPSTREAM=unix:///...`
+target and the output as `DCOMP_OUT_PROVIDER=unix:///...`. Cyclo consumes
+those targets through the official DComp Node SDK. The interface package knows
 nothing about Docker credentials, routing policy, or lifecycle.
+
+This private interface does not define a host API. Separately, a Provider image
+that can be the outer component must listen on port 8080 and implement
+`GET /health` plus `GET /v1/models`; `@cyclo/provider/http` supplies that small
+REST surface for Cyclo's built-in providers. Inference is never exposed on it.
 
 `npm run generate` produces both JavaScript bindings under `gen/` and the
 checked-in Python message and synchronous Connect client bindings under

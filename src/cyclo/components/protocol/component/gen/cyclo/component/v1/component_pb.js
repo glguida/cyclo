@@ -37,8 +37,8 @@ export const HealthStatus = /*@__PURE__*/
   tsEnum(HealthStatusSchema);
 
 /**
- * Component is the one interface every Cyclo component provides.
- * A successful RPC proves liveness; the response reports readiness.
+ * Component is a legacy Connect health interface retained for compatibility.
+ * Built-in components expose health through component-owned HTTP APIs instead.
  *
  * @generated from service cyclo.component.v1.Component
  */

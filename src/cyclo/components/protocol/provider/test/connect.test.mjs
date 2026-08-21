@@ -9,7 +9,7 @@ import {
   createResourceExhaustedError,
   resourceExhaustedRetryAt,
 } from "@cyclo/provider/errors";
-import { createDockerTransport } from "@cyclo/component/transport";
+import { createTestTransport } from "@cyclo/component/test-support";
 
 test("ConnectRPC preserves opaque request and streamed response strings", async () => {
   const requestPayload = " { \"schema\": {\"anyOf\":[true,false]}, \"order\": 1 } ";
@@ -37,7 +37,7 @@ test("ConnectRPC preserves opaque request and streamed response strings", async 
     const port = await listen(server);
     const client = createClient(
       Provider,
-      createDockerTransport(`dns:///127.0.0.1:${port}`),
+      createTestTransport(port),
     );
     const actual = [];
     for await (const response of client.infer({ model: "route/model", payload: requestPayload })) {
@@ -77,7 +77,7 @@ test("ConnectRPC propagates cancellation outside the payload", async () => {
     const port = await listen(server);
     const client = createClient(
       Provider,
-      createDockerTransport(`dns:///127.0.0.1:${port}`),
+      createTestTransport(port),
     );
     const controller = new AbortController();
     const iterator = client.infer(
@@ -111,7 +111,7 @@ test("ConnectRPC preserves typed resource exhaustion across the wire", async () 
     const port = await listen(server);
     const client = createClient(
       Provider,
-      createDockerTransport(`dns:///127.0.0.1:${port}`),
+      createTestTransport(port),
     );
     await assert.rejects(
       collect(client.infer({ model: "route/model", payload: "opaque" })),

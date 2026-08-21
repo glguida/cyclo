@@ -1,7 +1,8 @@
 # Cyclo components
 
-This directory is the component core. It is intentionally independent of
-Docker and of any particular lifecycle manager.
+This directory is Cyclo's shared component core. It validates declarations,
+constructs ConnectRPC servers and clients, adapts them to DComp 0.2 sockets,
+and provides small helpers for component-owned host HTTP APIs.
 
 A component is a program with a `component.conf`. A Protobuf service is an
 interface, and its fully qualified name is the interface identity. ConnectRPC
@@ -9,11 +10,12 @@ generates the HTTP handler and client contract from that service. Cyclo uses
 the Connect protocol over HTTP/1.1; gRPC and gRPC-Web are not part of this
 component contract.
 
-Components listen on `0.0.0.0:50051`. DComp gives a linked requirement named
-`upstream` a canonical target such as
-`DCOMP_LINK_UPSTREAM=dns:///provider:50051`. Each direct link is a private
-Docker network containing only its producer and consumer; no bearer token,
-credential file, service registry, or socket mount is involved.
+Private interfaces do not listen on a TCP port. DComp gives a linked input
+named `upstream` a target such as
+`DCOMP_IN_UPSTREAM=unix:///run/dcomp/in/upstream`, and gives a producer
+its corresponding `DCOMP_OUT_*` socket. `createDCompTransport()` uses the
+official `@dcomp/component` input options; `serveComponentOutput()` feeds
+claimed output connections into the native ConnectRPC HTTP server.
 
 ```text
 .proto service
@@ -23,19 +25,19 @@ credential file, service registry, or socket mount is involved.
     `-- require NAME SERVICE  construct a generated client
 ```
 
-Every component explicitly provides `cyclo.component.v1.Component`, whose
-single `Health` method distinguishes a reachable process from one that is not
-ready. `READY` is operational, `NOT_READY` is reachable but unavailable, and
-an unspecified status fails closed. Domain interfaces are separate services.
-Interface major versions live in their Protobuf package names; incompatible
-changes create `v2`.
+Host reachability is deliberately separate. A component that needs to be
+called from outside the DComp graph owns an ordinary REST API, normally with
+`GET /health`, rather than publishing a private protobuf interface. The legacy
+`cyclo.component.v1.Component` schema remains a shared internal health result
+vocabulary, but built-in declarations expose only domain interfaces that
+another component actually consumes.
 
 ## Declaration
 
 ```text
-component health-proxy
-provide cyclo.component.v1.Component
-require upstream cyclo.component.v1.Component
+component passthrough
+provide cyclo.provider.v1.Provider
+require upstream cyclo.provider.v1.Provider
 ```
 
 `require` has a local name because a component may need the same interface
@@ -43,8 +45,8 @@ more than once. The declaration contains no URL, target, container, discovery,
 or routing policy. The host configuration binds requirement names to component
 endpoints.
 
-Unknown directives, duplicate names, malformed interface names, missing base
-health, and interfaces absent from the compiled schema fail validation. A
+Unknown directives, duplicate names, malformed interface names, and interfaces
+absent from the compiled schema fail validation. A
 provided interface is also rejected at startup unless every RPC has an
 implementation; Connect's permissive unimplemented-method fallback is not used.
 
@@ -80,11 +82,10 @@ npm run check -- test/fixtures/valid.conf gen/schema.json
 
 Buf lints the contracts, generates native ESM plus declarations in `gen/`, and
 emits `gen/schema.json` for language-neutral declaration validation. The tests
-also make a real generated Connect call over TCP and verify DComp target
-parsing.
+exercise generated Connect handlers and DComp socket adapters.
 
-This package deliberately owns only the common Component interface. Cyclo's
-Provider control plane and opaque Pi transport live in the sibling
+This package deliberately owns only the common Component result schema and
+transport helpers. Cyclo's Provider control plane and opaque Pi transport live in the sibling
 `../provider` package. It
 defines catalogue and inference semantics explicitly rather than disguising a
 native model API as `path + headers + bytes` inside Protobuf.

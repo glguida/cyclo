@@ -1,14 +1,20 @@
-import { createClient } from "@connectrpc/connect";
-
-import { Component, HealthStatus } from "../gen/cyclo/component/v1/component_pb.js";
-import { LOCAL_COMPONENT_TARGET } from "./links.mjs";
-import { createDockerTransport } from "./transport.mjs";
+import { COMPONENT_API_PORT } from "./http.mjs";
 
 export async function checkComponentHealth({
-  target = LOCAL_COMPONENT_TARGET,
+  url = `http://127.0.0.1:${COMPONENT_API_PORT}/health`,
   timeoutMs = 1_000,
 } = {}) {
-  const client = createClient(Component, createDockerTransport(target));
-  const response = await client.health({}, { timeoutMs });
-  return response.status === HealthStatus.READY;
+  if (typeof url !== "string" || !url) {
+    throw new TypeError("health URL must be a non-empty string");
+  }
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new TypeError("health timeout must be a positive integer");
+  }
+  const response = await fetch(url, {
+    headers: { accept: "application/json" },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) return false;
+  const document = await response.json();
+  return document?.status === "ready";
 }

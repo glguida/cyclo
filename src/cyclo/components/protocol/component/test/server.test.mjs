@@ -1,54 +1,44 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createClient } from "@connectrpc/connect";
 import { Component, HealthStatus } from "@cyclo/component/contract";
 
 import { resolveBindings } from "../src/bindings.mjs";
 import { parseDeclaration } from "../src/declaration.mjs";
-import { checkComponentHealth } from "../src/health.mjs";
 import {
-  COMPONENT_HOST,
-  COMPONENT_PORT,
   closeComponentServer,
   createComponentServer,
-  listenComponentServer,
+  serveComponentOutput,
 } from "../src/server.mjs";
+import {
+  createTestTransport,
+  listenTestServer,
+} from "../src/test-support.mjs";
 
-test("component listener defaults match the DComp contract", () => {
-  assert.equal(COMPONENT_HOST, "0.0.0.0");
-  assert.equal(COMPONENT_PORT, 50051);
-});
-
-test("listens on TCP and close is idempotent", async () => {
+test("component server handles ConnectRPC in an isolated TCP fixture", async () => {
   const server = healthServer();
   try {
-    const address = await listenComponentServer(server, {
-      host: "127.0.0.1",
-      port: 0,
-    });
-    const target = `dns:///127.0.0.1:${address.port}`;
-    assert.equal(await checkComponentHealth({ target }), true);
+    const address = await listenTestServer(server);
+    const client = createClient(Component, createTestTransport(address.port));
+    assert.equal((await client.health({})).status, HealthStatus.READY);
     await Promise.all([
       closeComponentServer(server),
       closeComponentServer(server),
     ]);
-    await assert.rejects(checkComponentHealth({ target, timeoutMs: 50 }));
+    await assert.rejects(client.health({}));
   } finally {
     await closeComponentServer(server);
   }
 });
 
-test("rejects invalid listener options before opening a port", async () => {
-  for (const options of [
-    { host: "" },
-    { port: -1 },
-    { port: 65_536 },
-    { port: 1.5 },
-  ]) {
-    const server = healthServer();
-    await assert.rejects(listenComponentServer(server, options), /host|port/u);
-    assert.equal(server.listening, false);
-  }
+test("requires the DComp 0.2 output environment", async () => {
+  const server = healthServer();
+  await assert.rejects(
+    serveComponentOutput(server, "health", { env: {} }),
+    /DCOMP_OUT_HEALTH/u,
+  );
+  await closeComponentServer(server);
 });
 
 function healthServer() {

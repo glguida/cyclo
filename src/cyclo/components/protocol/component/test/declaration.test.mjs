@@ -24,12 +24,14 @@ test("parses provided interfaces and named requirements", () => {
   });
 });
 
-test("requires the common component interface", () => {
-  assert.throws(
-    () => parseDeclaration("component broken\nprovide example.v1.Other\n"),
-    (error) =>
-      error instanceof DeclarationError &&
-      error.message.includes(`must provide ${COMPONENT_INTERFACE}`),
+test("does not impose a lifecycle interface on the DComp graph", () => {
+  assert.deepEqual(
+    parseDeclaration("component terminal\nrequire api example.v1.Other\n"),
+    {
+      name: "terminal",
+      provides: [],
+      requires: [{ name: "api", service: "example.v1.Other" }],
+    },
   );
 });
 

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { Component } from "@cyclo/component/contract";
 import { registerProvides, resolveBindings } from "@cyclo/component/bindings";
 import { parseDeclaration } from "@cyclo/component/declaration";
 import { servicesFromDescriptorSet } from "@cyclo/component/schema";
@@ -39,11 +38,10 @@ test("generated schema contains the Provider interface", async () => {
 test("a pass-through provides Provider and requires one named upstream", () => {
   const declaration = parseDeclaration(`
     component passthrough
-    provide cyclo.component.v1.Component
     provide cyclo.provider.v1.Provider
     require upstream cyclo.provider.v1.Provider
   `);
-  const bindings = resolveBindings(declaration, [Component, Provider]);
+  const bindings = resolveBindings(declaration, [Provider]);
 
   assert.equal(bindings.provides.get(Provider.typeName), Provider);
   assert.equal(bindings.requires.get("upstream"), Provider);
@@ -52,12 +50,11 @@ test("a pass-through provides Provider and requires one named upstream", () => {
 test("a multiplexer has distinct inputs of the same Provider interface", () => {
   const declaration = parseDeclaration(`
     component multiplexer
-    provide cyclo.component.v1.Component
     provide cyclo.provider.v1.Provider
     require primary cyclo.provider.v1.Provider
     require secondary cyclo.provider.v1.Provider
   `);
-  const bindings = resolveBindings(declaration, [Component, Provider]);
+  const bindings = resolveBindings(declaration, [Provider]);
 
   assert.equal(bindings.requires.size, 2);
   assert.equal(bindings.requires.get("primary"), Provider);
@@ -67,10 +64,9 @@ test("a multiplexer has distinct inputs of the same Provider interface", () => {
 test("Provider implementations must implement both RPCs before registration", () => {
   const declaration = parseDeclaration(`
     component incomplete-provider
-    provide cyclo.component.v1.Component
     provide cyclo.provider.v1.Provider
   `);
-  const bindings = resolveBindings(declaration, [Component, Provider]);
+  const bindings = resolveBindings(declaration, [Provider]);
   let registrations = 0;
   const router = { service() { registrations += 1; } };
 
@@ -80,7 +76,6 @@ test("Provider implementations must implement both RPCs before registration", ()
         router,
         bindings,
         new Map([
-          [Component.typeName, { health() {} }],
           [Provider.typeName, { listModels() { return { models: [] }; } }],
         ]),
       ),

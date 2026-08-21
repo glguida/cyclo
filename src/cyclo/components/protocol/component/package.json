@@ -17,11 +17,12 @@
     },
     "./declaration": "./src/declaration.mjs",
     "./health": "./src/health.mjs",
-    "./links": "./src/links.mjs",
+    "./http": "./src/http.mjs",
     "./schema": "./src/schema.mjs",
     "./schema.json": "./gen/schema.json",
     "./server": "./src/server.mjs",
-    "./transport": "./src/transport.mjs"
+    "./transport": "./src/transport.mjs",
+    "./test-support": "./src/test-support.mjs"
   },
   "bin": {
     "cyclo-component-check": "src/check.mjs"
@@ -34,7 +35,8 @@
   "dependencies": {
     "@bufbuild/protobuf": "2.12.1",
     "@connectrpc/connect": "2.1.2",
-    "@connectrpc/connect-node": "2.1.2"
+    "@connectrpc/connect-node": "2.1.2",
+    "@dcomp/component": "file:../../vendor/dcomp-component"
   },
   "devDependencies": {
     "@bufbuild/buf": "1.72.0",

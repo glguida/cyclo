@@ -15,6 +15,7 @@
       "default": "./gen/cyclo/provider/v1/provider_pb.js"
     },
     "./errors": "./src/errors.mjs",
+    "./http": "./src/http.mjs",
     "./protocol": "./src/protocol.mjs",
     "./schema.json": "./gen/schema.json"
   },
@@ -26,13 +27,13 @@
   },
   "dependencies": {
     "@bufbuild/protobuf": "2.12.1",
-    "@connectrpc/connect": "2.1.2"
+    "@connectrpc/connect": "2.1.2",
+    "@cyclo/component": "file:../component"
   },
   "devDependencies": {
     "@bufbuild/buf": "1.72.0",
     "@bufbuild/protoc-gen-es": "2.12.1",
-    "@connectrpc/connect-node": "2.1.2",
-    "@cyclo/component": "file:../component"
+    "@connectrpc/connect-node": "2.1.2"
   },
   "engines": {
     "node": ">=20"

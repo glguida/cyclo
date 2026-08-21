@@ -1,0 +1,26 @@
+{
+  "name": "@dcomp/component",
+  "version": "0.2.0",
+  "description": "Dependency-free Node.js helpers for DComp component sockets",
+  "type": "module",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/glguida/dcomp.git",
+    "directory": "sdk/node"
+  }
+}
