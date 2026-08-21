@@ -3,8 +3,8 @@
 This embedded Pi extension is the team-side endpoint of Cyclo's provider
 transport. It is not a component and owns no credentials.
 
-At startup it calls `Provider.ListModels` at the canonical DComp target in
-`DCOMP_LINK_PROVIDER`, checks the advertised Pi inference-format version, and
+At startup it calls `Provider.ListModels` through the DComp 0.2 SDK input named
+`provider` (`DCOMP_IN_PROVIDER`), checks the advertised Pi inference-format version, and
 registers the returned `PROVIDER/MODEL` entries with Pi.
 
 For inference it serializes exactly one call frame:
@@ -36,6 +36,6 @@ npm ci
 npm test
 ```
 
-The tests use a real TCP ConnectRPC server and prove that signed
+The tests use a real ConnectRPC server and prove that signed
 history, unknown fields, and unrestricted JSON Schema constructs such as
 `anyOf` cross the boundary unchanged.

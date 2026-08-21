@@ -16,6 +16,7 @@ RUN npm ci --legacy-peer-deps --omit=dev --no-audit --no-fund \
 # source trees at stable absolute paths lets Pi load the adapter as a local
 # package without downloading or copying code when a team starts.
 WORKDIR /opt/cyclo
+COPY vendor/dcomp-component ./vendor/dcomp-component
 COPY protocol/component/package.json protocol/component/package-lock.json ./protocol/component/
 COPY protocol/component/src ./protocol/component/src
 COPY protocol/component/gen ./protocol/component/gen

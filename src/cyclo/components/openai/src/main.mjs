@@ -5,31 +5,31 @@ import { fileURLToPath } from "node:url";
 
 import { Code, ConnectError } from "@connectrpc/connect";
 import {
-  closeComponentServer,
-  listenComponentServer,
-} from "@cyclo/component/server";
+  COMPONENT_API_HOST,
+  COMPONENT_API_PORT,
+  closeHostAPIServer,
+  listenHostAPIServer,
+  serverFailure,
+} from "@cyclo/component/http";
 
 import { createOpenAIHTTPServer } from "./http.mjs";
-import { createOpenAIComponentServer } from "./server.mjs";
 import { createOpenAIServices } from "./services.mjs";
 import { createProviderBinding } from "./upstream.mjs";
 
-export const OPENAI_HTTP_HOST = "0.0.0.0";
-export const OPENAI_HTTP_PORT = 8080;
+export const OPENAI_HTTP_HOST = COMPONENT_API_HOST;
+export const OPENAI_HTTP_PORT = COMPONENT_API_PORT;
 
 export async function runOpenAI({
   env = process.env,
   signalSource = process,
   createProvider = createProviderBinding,
   createServices = createOpenAIServices,
-  createComponentServer = createOpenAIComponentServer,
   createHTTPServer = createOpenAIHTTPServer,
-  componentListenOptions,
   httpListenOptions,
-  onListening = ({ component, openai }) => {
+  onListening = ({ openai }) => {
     console.error(
-      `Cyclo OpenAI component listening on component port ${component.port} `
-      + `and http://${displayHost(openai.address)}:${openai.port}/v1`,
+      `Cyclo OpenAI component listening at `
+      + `http://${displayHost(openai.address)}:${openai.port}/v1`,
     );
   },
 } = {}) {
@@ -52,35 +52,28 @@ export async function runOpenAI({
   signalSource.once("SIGTERM", onSigterm);
   signalSource.once("SIGINT", onSigint);
 
-  let componentServer;
   let httpServer;
   try {
     const provider = await createProvider({ env });
     if (shutdown.signal.aborted) return;
     const services = createServices({ provider });
-    componentServer = await createComponentServer({
-      services,
-      shutdownSignal: shutdown.signal,
-    });
     httpServer = createHTTPServer({
       client: provider.client,
+      component: services.component,
       apiKey: environmentAPIKey(env.CYCLO_OPENAI_API_KEY),
       shutdownSignal: shutdown.signal,
     });
+    const httpFailure = serverFailure(httpServer);
+    void httpFailure.catch(() => {});
 
-    const componentAddress = await listenComponentServer(
-      componentServer,
-      componentListenOptions,
-    );
-    const openAIAddress = await listenHTTPServer(httpServer, {
+    const openAIAddress = await listenHostAPIServer(httpServer, {
       host: httpListenOptions?.host ?? nonEmpty(env.CYCLO_OPENAI_HOST) ?? OPENAI_HTTP_HOST,
       port: httpListenOptions?.port ?? environmentPort(env.CYCLO_OPENAI_PORT),
     });
-    onListening?.({ component: componentAddress, openai: openAIAddress });
+    onListening?.({ openai: openAIAddress });
     await Promise.race([
       signaled,
-      serverFailure(componentServer),
-      serverFailure(httpServer),
+      httpFailure,
     ]);
   } finally {
     signalSource.removeListener("SIGTERM", onSigterm);
@@ -88,10 +81,7 @@ export async function runOpenAI({
     if (!shutdown.signal.aborted) {
       shutdown.abort(new ConnectError("openai component stopped", Code.Unavailable));
     }
-    await Promise.all([
-      componentServer ? closeComponentServer(componentServer) : Promise.resolve(),
-      httpServer ? closeHTTPServer(httpServer) : Promise.resolve(),
-    ]);
+    if (httpServer) await closeHostAPIServer(httpServer);
   }
 }
 
@@ -123,39 +113,6 @@ function environmentAPIKey(value) {
 
 function displayHost(address) {
   return ["0.0.0.0", "::"].includes(address) ? "127.0.0.1" : address;
-}
-
-function listenHTTPServer(server, { host, port }) {
-  if (typeof host !== "string" || !host) {
-    throw new TypeError("OpenAI HTTP host must be a non-empty string");
-  }
-  if (!Number.isSafeInteger(port) || port < 0 || port > 65_535) {
-    throw new TypeError("OpenAI HTTP port must be an integer between 0 and 65535");
-  }
-  return new Promise((resolve, reject) => {
-    const onError = (error) => {
-      server.off("listening", onReady);
-      reject(error);
-    };
-    const onReady = () => {
-      server.off("error", onError);
-      resolve(server.address());
-    };
-    server.once("error", onError);
-    server.once("listening", onReady);
-    server.listen(port, host);
-  });
-}
-
-function closeHTTPServer(server) {
-  if (!server.listening) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    server.close((error) => (error ? reject(error) : resolve()));
-  });
-}
-
-function serverFailure(server) {
-  return new Promise((_, reject) => server.once("error", reject));
 }
 
 function isMain() {

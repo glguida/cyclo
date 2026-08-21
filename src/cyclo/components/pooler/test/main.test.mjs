@@ -3,7 +3,10 @@ import { EventEmitter } from "node:events";
 import test from "node:test";
 
 import { createClient } from "@connectrpc/connect";
-import { createDockerTransport } from "@cyclo/component/transport";
+import {
+  createTestTransport,
+  listenTestServer,
+} from "@cyclo/component/test-support";
 import { Provider } from "@cyclo/provider/contract";
 import { PI_INFERENCE_FORMAT } from "@cyclo/provider/protocol";
 
@@ -16,7 +19,8 @@ test("the image command is the pool configuration, with no serve subcommand", as
 
 test("SIGTERM cancels active inference and closes the component listener", async () => {
   const signalSource = new EventEmitter();
-  const listening = deferred();
+  const apiListening = deferred();
+  const providerListening = deferred();
   const canceled = deferred();
   const upstream = {
     client: {
@@ -42,14 +46,24 @@ test("SIGTERM cancels active inference and closes the component listener", async
     env: { DCOMP_COMPONENT_NAME: "pool" },
     signalSource,
     createUpstream: async () => upstream,
-    listenOptions: { host: "127.0.0.1", port: 0 },
-    onListening: listening.resolve,
+    apiListenOptions: { host: "127.0.0.1", port: 0 },
+    onListening: apiListening.resolve,
+    serveOutput: async (server, _name, { signal }) => {
+      providerListening.resolve(await listenTestServer(server));
+      await aborted(signal);
+    },
   });
 
-  const address = await listening.promise;
+  const [apiAddress, providerAddress] = await Promise.all([
+    apiListening.promise,
+    providerListening.promise,
+  ]);
+  assert.equal((await fetch(
+    `http://127.0.0.1:${apiAddress.port}/health`,
+  )).status, 200);
   const client = createClient(
     Provider,
-    createDockerTransport(`dns:///127.0.0.1:${address.port}`),
+    createTestTransport(providerAddress.port),
   );
   const iterator = client.infer({ model: "pool/balanced", payload: "opaque" })[
     Symbol.asyncIterator

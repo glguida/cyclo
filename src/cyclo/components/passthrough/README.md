@@ -6,14 +6,17 @@ upstream:
 
 ```text
 component passthrough
-provide cyclo.component.v1.Component
 provide cyclo.provider.v1.Provider
 require upstream cyclo.provider.v1.Provider
 ```
 
-It listens on `0.0.0.0:50051` and reads the upstream target from
-`DCOMP_LINK_UPSTREAM`, for example `dns:///gateway:50051`. Both connections
-use ConnectRPC over HTTP/1.1 TCP on DComp-owned private networks.
+It uses the DComp 0.2 SDK to connect `DCOMP_IN_UPSTREAM` and serve
+`DCOMP_OUT_PROVIDER`; both are proxy-owned Unix sockets carrying ConnectRPC
+over HTTP/1.1. It has no private-interface TCP listener.
+
+Separately, it serves `GET /health` and `GET /v1/models` on port 8080. That
+small REST API lets the component be selected as Cyclo's outer Provider; it is
+not part of the Provider interface and does not expose inference.
 
 The pass-through never parses or reserializes `Infer.payload`. Whitespace,
 property order, unknown Pi fields, and future events are preserved as strings.
@@ -22,8 +25,8 @@ credential. ConnectRPC propagates streaming, backpressure, cancellation,
 and transport errors. The pass-through adds no `Infer` deadline; its bounded
 deadline is used only while probing the upstream catalogue for health.
 
-`Component.Health` makes a bounded `ListModels` call and reports only `ready`
-or a generic dependency failure.
+`GET /health` makes a bounded private `ListModels` call and reports only
+`ready` or a generic dependency failure.
 
 ```sh
 npm ci

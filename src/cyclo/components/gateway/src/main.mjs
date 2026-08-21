@@ -6,11 +6,17 @@ import { fileURLToPath } from "node:url";
 import { Code, ConnectError } from "@connectrpc/connect";
 import {
   closeComponentServer,
-  listenComponentServer,
+  serveComponentOutput,
 } from "@cyclo/component/server";
+import {
+  closeHostAPIServer,
+  listenHostAPIServer,
+  serverFailure,
+} from "@cyclo/component/http";
 
 import { aggregateUsageFile } from "./audit.mjs";
 import { formatSupportedProviders } from "./providers.mjs";
+import { createGatewayHTTPServer } from "./http.mjs";
 import { createGatewayServer } from "./server.mjs";
 
 const DEFAULT_USAGE_PATH = "/var/lib/cyclo-gateway/usage.jsonl";
@@ -20,8 +26,10 @@ export async function runGateway({
   createServices = loadDefaultServices,
   env = process.env,
   signalSource = process,
-  listenOptions,
+  apiListenOptions,
   onListening,
+  createHTTPServer = createGatewayHTTPServer,
+  serveOutput = serveComponentOutput,
 } = {}) {
   const shutdown = new AbortController();
   let notifySignal;
@@ -40,6 +48,8 @@ export async function runGateway({
   signalSource.once("SIGINT", onSigint);
 
   let server;
+  let httpServer;
+  let outputLoop;
   try {
     const resolvedServices = services
       ?? await createServices({ env, signal: shutdown.signal });
@@ -49,17 +59,40 @@ export async function runGateway({
       services: resolvedServices,
       shutdownSignal: shutdown.signal,
     });
-    const address = await listenComponentServer(server, listenOptions);
+    httpServer = createHTTPServer({
+      services: resolvedServices,
+      shutdownSignal: shutdown.signal,
+    });
+    const componentFailure = serverFailure(server);
+    const httpFailure = serverFailure(httpServer);
+    outputLoop = serveOutput(server, "provider", {
+      signal: shutdown.signal,
+      env,
+    });
+    const outputFailure = unexpectedOutputStop(outputLoop, shutdown.signal);
+    for (const failure of [componentFailure, httpFailure, outputFailure]) {
+      void failure.catch(() => {});
+    }
+    const address = await listenHostAPIServer(httpServer, apiListenOptions);
     onListening?.(address);
 
-    await Promise.race([signaled, serverFailure(server)]);
+    await Promise.race([
+      signaled,
+      outputFailure,
+      componentFailure,
+      httpFailure,
+    ]);
   } finally {
     signalSource.removeListener("SIGTERM", onSigterm);
     signalSource.removeListener("SIGINT", onSigint);
     if (!shutdown.signal.aborted) {
       shutdown.abort(new ConnectError("gateway stopped", Code.Unavailable));
     }
-    if (server) await closeComponentServer(server);
+    await Promise.all([
+      server ? closeComponentServer(server) : Promise.resolve(),
+      httpServer ? closeHostAPIServer(httpServer) : Promise.resolve(),
+      outputLoop ? outputLoop.catch(() => {}) : Promise.resolve(),
+    ]);
   }
 }
 
@@ -111,8 +144,9 @@ async function loadDefaultServices(options) {
   return createGatewayServices(options);
 }
 
-function serverFailure(server) {
-  return new Promise((_, reject) => server.once("error", reject));
+async function unexpectedOutputStop(outputLoop, signal) {
+  await outputLoop;
+  if (!signal.aborted) throw new Error("gateway Provider output stopped");
 }
 
 function isMain() {

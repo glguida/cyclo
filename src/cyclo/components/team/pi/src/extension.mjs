@@ -1,5 +1,5 @@
 import { createClient } from "@connectrpc/connect";
-import { createDockerTransport } from "@cyclo/component/transport";
+import { createDCompTransport } from "@cyclo/component/transport";
 import { Provider } from "@cyclo/provider/contract";
 
 import { groupModels, streamProvider } from "./adapter.mjs";
@@ -7,14 +7,13 @@ import { groupModels, streamProvider } from "./adapter.mjs";
 const CATALOGUE_TIMEOUT_MS = 10_000;
 
 export default async function cycloProviderExtension(pi) {
-  return registerCycloProviders(pi, {
-    target: process.env.DCOMP_LINK_PROVIDER,
-  });
+  return registerCycloProviders(pi);
 }
 
 export async function registerCycloProviders(pi, {
-  target,
-  client = providerClient(target),
+  input = "provider",
+  env = process.env,
+  client = providerClient(input, env),
   catalogueTimeoutMs = CATALOGUE_TIMEOUT_MS,
   warn = console.warn,
 } = {}) {
@@ -69,8 +68,8 @@ export async function registerCycloProviders(pi, {
   return groups.size;
 }
 
-export function providerClient(target) {
-  return createClient(Provider, createDockerTransport(target));
+export function providerClient(input = "provider", env = process.env) {
+  return createClient(Provider, createDCompTransport(input, env));
 }
 
 function routeKey(provider, model) {

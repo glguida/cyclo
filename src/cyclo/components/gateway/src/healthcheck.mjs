@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url";
 import { checkComponentHealth } from "@cyclo/component/health";
 
 export async function checkGatewayHealth({
-  target,
+  url,
   timeoutMs = 1_000,
 } = {}) {
-  return checkComponentHealth({ target, timeoutMs });
+  return checkComponentHealth({ url, timeoutMs });
 }
 
 function isMain() {

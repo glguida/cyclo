@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { resolveBindings } from "@cyclo/component/bindings";
-import { Component, HealthStatus } from "@cyclo/component/contract";
 import { parseDeclaration } from "@cyclo/component/declaration";
 import {
   closeComponentServer,
   createComponentServer,
-  listenComponentServer,
 } from "@cyclo/component/server";
 import { Provider } from "@cyclo/provider/contract";
 
@@ -18,19 +19,13 @@ test("createUpstreamBinding uses only its DComp link and never carries caller cr
   const bindings = resolveBindings(
     parseDeclaration(`
       component test-upstream
-      provide cyclo.component.v1.Component
       provide cyclo.provider.v1.Provider
     `),
-    [Component, Provider],
+    [Provider],
   );
   const server = createComponentServer({
     bindings,
     implementations: new Map([
-      [Component.typeName, {
-        health() {
-          return { status: HealthStatus.READY, message: "ready" };
-        },
-      }],
       [Provider.typeName, {
         listModels(_request, context) {
           requestHeaders = new Headers(context.requestHeader);
@@ -40,15 +35,15 @@ test("createUpstreamBinding uses only its DComp link and never carries caller cr
       }],
     ]),
   });
-  t.after(() => closeComponentServer(server));
-  const address = await listenComponentServer(server, {
-    host: "127.0.0.1",
-    port: 0,
+  const fixture = await listenInputFixture(server);
+  t.after(async () => {
+    await closeComponentServer(server);
+    await fixture.cleanup();
   });
 
   const binding = await createUpstreamBinding({
     env: {
-      DCOMP_LINK_UPSTREAM: `dns:///127.0.0.1:${address.port}`,
+      DCOMP_IN_UPSTREAM: fixture.target,
     },
   });
   const controller = new AbortController();
@@ -75,13 +70,26 @@ test("createUpstreamBinding requires a canonical DComp target", () => {
   assert.throws(
     () => createUpstreamBinding({
       env: {
-        DCOMP_LINK_UPSTREAM: "upstream:50051",
+        DCOMP_IN_UPSTREAM: "upstream.sock",
       },
     }),
-    /dns:\/\/\/host:port/u,
+    /DCOMP_IN_UPSTREAM/u,
   );
   assert.throws(
     () => createUpstreamBinding({ env: {} }),
-    /DCOMP_LINK_UPSTREAM is required/u,
+    /DCOMP_IN_UPSTREAM is empty/u,
   );
 });
+
+async function listenInputFixture(server) {
+  const root = await mkdtemp(join(tmpdir(), "cyclo-dcomp-input-"));
+  const path = join(root, "upstream.sock");
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, resolve);
+  });
+  return {
+    target: `unix://${path}`,
+    cleanup: () => rm(root, { recursive: true, force: true }),
+  };
+}

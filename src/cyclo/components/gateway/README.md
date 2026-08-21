@@ -8,17 +8,26 @@ native Pi `Models` runtime, `CredentialStore`, and `ModelsStore` projection.
 
 ```text
 component gateway
-provide cyclo.component.v1.Component
-provide cyclo.gateway.v1.Discovery
-provide cyclo.gateway.v1.Usage
-provide cyclo.gateway.v1.Admin
 provide cyclo.provider.v1.Provider
 ```
 
-All services use ConnectRPC over HTTP/1.1 on `0.0.0.0:50051`. DComp exposes the
-Provider interface to linked consumers on private Docker networks and publishes
-the same component port on a dynamic host-loopback port for Cyclo's Discovery,
-Usage, and Admin calls. Only the gateway container mounts
+The Provider interface is private ConnectRPC served through the DComp 0.2 SDK's
+`DCOMP_OUT_PROVIDER` Unix socket. Independently, the gateway listens on port
+8080 for a component-owned REST API:
+
+```text
+GET  /health
+GET  /v1/models
+GET  /v1/providers
+GET  /v1/usage
+POST /v1/login
+POST /v1/logout
+POST /v1/rename
+```
+
+DComp publishes that HTTP port only on a dynamic host-loopback port. The REST
+surface is not a set of DComp interfaces and it never exposes inference. Only
+the gateway container mounts
 `/var/lib/cyclo-gateway`, containing `auth.json`, `models-cache.json`, and
 `usage.jsonl`.
 
@@ -50,9 +59,9 @@ the model catalogue, request payload, Docker arguments, logs, or downstream
 containers. Login runs the provider's native Pi login flow against a staged
 credential store, verifies Pi's available models, and atomically replaces only
 that account in `auth.json`; an unknown provider or unusable catalogue leaves
-the previous credential store and running gateway untouched. Successful
-Login, Logout, and Rename calls reload the in-process catalogue before their
-Admin response, so the updated models become visible without a service restart.
+the previous credential store and running gateway untouched. Successful login,
+logout, and rename REST requests reload the in-process catalogue before their
+response, so the updated models become visible without a service restart.
 Credential mutations use the same kernel lock and atomic replacement as OAuth
 refresh, and never rewrite `usage.jsonl`. Rename preserves the concrete provider
 when upgrading a legacy credential that inferred it from its old account name.
@@ -79,15 +88,15 @@ provider flow whose only completion path is a loopback browser callback inside
 the container is not supported; choose its manual-code or device-code option
 when available.
 
-Admin Login, Logout, and Rename are serialized with each other. They do not
-block Provider inference, model listing, Discovery, or Usage while a user is
-answering login prompts. Read paths use the current immutable catalogue
-snapshot; a successful Admin operation builds and swaps in its replacement
+Login, logout, and rename are serialized with each other. They do not block
+Provider inference or the REST model, provider, and usage reads while a user
+is answering login prompts. Read paths use the current immutable catalogue
+snapshot; a successful credential mutation builds and swaps in its replacement
 before replying. The gateway coordinates account persistence with snapshot
 replacement: inference for affected accounts drains before commit, and a hard
 catalogue reload failure restores the affected credential and model-cache
-entries before the RPC fails. Login uses the component's standard input and
-output through a temporary DComp attachment.
+entries before the REST request fails. Login uses the component's standard
+input and output through a temporary DComp attachment.
 
 Models using the Pi inference format must publish positive context-window and
 output-token limits. The gateway excludes an unusable model without hiding
@@ -118,7 +127,7 @@ restart repair has run.
 | `/var/lib/cyclo-gateway/auth.json` | API keys and OAuth credentials | private, writable |
 | `/var/lib/cyclo-gateway/models-cache.json` | Pi dynamic model catalogues, scoped by account | private, writable |
 | `/var/lib/cyclo-gateway/usage.jsonl` | request/token audit | private, writable |
-| TCP port `50051` | Component, Provider, Discovery, Usage, and Admin ConnectRPC | DComp links and a dynamic host-loopback publication |
+| TCP port `8080` | Component-owned health, catalogue, discovery, usage, and account REST API | dynamic host-loopback publication |
 
 ## Build and test
 
@@ -137,14 +146,14 @@ docker build -f gateway/Dockerfile -t cyclo-gateway-component .
 ```
 
 Cyclo does not launch a second copy of this image for administration. It calls
-Discovery and Usage on the running component, calls Logout and Rename as unary
-Admin RPCs while holding Cyclo's runtime operation lock, and combines
-Admin.Login with `dcomp attach` so the login code uses the running component's
-fd 0/1/2. The lock excludes concurrent Cyclo lifecycle work; the attachment
-keeps the selected login generation stable for the RPC lifetime. Logout is local
-removal and does not attempt provider-side token revocation.
+the running component's REST routes while holding Cyclo's runtime operation
+lock, and combines `POST /v1/login` with `dcomp attach` so the login code uses
+the running component's fd 0/1/2. The lock excludes concurrent Cyclo lifecycle
+work; the attachment keeps the selected login generation stable for the HTTP
+request lifetime. Logout is local removal and does not attempt provider-side
+token revocation.
 
-The dynamic gateway publication is loopback-only, but the gateway protocol has
+The dynamic gateway publication is loopback-only, but the gateway REST API has
 no per-request authentication. Host processes able to reach that port are
 inside the gateway administration boundary; it must not be published on an
 untrusted interface.

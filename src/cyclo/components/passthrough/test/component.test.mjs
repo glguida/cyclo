@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { createClient } from "@connectrpc/connect";
 import { resolveBindings } from "@cyclo/component/bindings";
-import { Component, HealthStatus } from "@cyclo/component/contract";
+import { HealthStatus } from "@cyclo/component/contract";
 import { parseDeclaration } from "@cyclo/component/declaration";
 import {
   closeComponentServer,
   createComponentServer,
-  listenComponentServer,
 } from "@cyclo/component/server";
-import { createDockerTransport } from "@cyclo/component/transport";
+import {
+  createTestTransport,
+  listenTestServer,
+} from "@cyclo/component/test-support";
 import { Modality, Provider } from "@cyclo/provider/contract";
 import { PI_INFERENCE_FORMAT } from "@cyclo/provider/protocol";
 
@@ -27,7 +31,7 @@ test("declares exactly one upstream Provider", async () => {
   const declaration = parseDeclaration(await readFile(declarationUrl, "utf8"));
   assert.deepEqual(declaration, {
     name: "passthrough",
-    provides: [Component.typeName, Provider.typeName],
+    provides: [Provider.typeName],
     requires: [{ name: "upstream", service: Provider.typeName }],
   });
 });
@@ -89,14 +93,17 @@ test("forwards the complete typed model catalogue unchanged", async () => {
 
 test("reports upstream health without leaking dependency errors", async () => {
   await withPassthrough({}, async ({ component, observed }) => {
+    const signal = new AbortController().signal;
     observed.failHealth = true;
-    assert.deepEqual(await component.health({}), {
-      $typeName: "cyclo.component.v1.HealthResponse",
+    assert.deepEqual(await component.health({}, { signal }), {
       status: HealthStatus.NOT_READY,
       message: "upstream provider unavailable",
     });
     observed.failHealth = false;
-    assert.equal((await component.health({})).status, HealthStatus.READY);
+    assert.equal(
+      (await component.health({}, { signal })).status,
+      HealthStatus.READY,
+    );
   });
 });
 
@@ -120,21 +127,34 @@ test("SIGTERM aborts active inference and closes the output listener", async () 
   const observed = state();
   const upstream = upstreamServer(observed, { wait: true, canceled });
   const signalSource = new EventEmitter();
-  const upstreamTarget = await listenTarget(upstream);
-  const listening = deferred();
+  const upstreamFixture = await listenInputFixture(upstream);
+  const apiListening = deferred();
+  const providerListening = deferred();
   const running = runPassthrough({
     env: {
-      DCOMP_LINK_UPSTREAM: upstreamTarget,
+      DCOMP_IN_UPSTREAM: upstreamFixture.target,
     },
     signalSource,
-    listenOptions: { host: "127.0.0.1", port: 0 },
-    onListening: listening.resolve,
+    apiListenOptions: { host: "127.0.0.1", port: 0 },
+    onListening: apiListening.resolve,
+    serveOutput: async (server, _name, { signal }) => {
+      providerListening.resolve(await listenTestServer(server));
+      await aborted(signal);
+    },
   });
 
   try {
-    const address = await listening.promise;
-    const outputTarget = `dns:///127.0.0.1:${address.port}`;
-    const provider = createClient(Provider, createDockerTransport(outputTarget));
+    const [apiAddress, providerAddress] = await Promise.all([
+      apiListening.promise,
+      providerListening.promise,
+    ]);
+    assert.equal((await fetch(
+      `http://127.0.0.1:${apiAddress.port}/health`,
+    )).status, 200);
+    const provider = createClient(
+      Provider,
+      createTestTransport(providerAddress.port),
+    );
     const iterator = provider.infer({ model: "account/model", payload: "opaque" })[
       Symbol.asyncIterator
     ]();
@@ -147,31 +167,37 @@ test("SIGTERM aborts active inference and closes the output listener", async () 
     signalSource.emit("SIGTERM");
     await running.catch(() => {});
     await closeComponentServer(upstream);
+    await upstreamFixture.cleanup();
   }
 });
 
 async function withPassthrough(options, run) {
   const observed = state();
   const upstream = upstreamServer(observed, options);
+  const upstreamFixture = await listenInputFixture(upstream);
   let passthrough;
   try {
-    const upstreamTarget = await listenTarget(upstream);
     const binding = createUpstreamBinding({
-      env: { DCOMP_LINK_UPSTREAM: upstreamTarget },
+      env: { DCOMP_IN_UPSTREAM: upstreamFixture.target },
+    });
+    const services = createPassthroughServices({
+      upstream: binding,
+      healthTimeoutMs: 100,
     });
     passthrough = await createPassthroughServer({
-      services: createPassthroughServices({ upstream: binding, healthTimeoutMs: 100 }),
+      services,
     });
-    const outputTarget = await listenTarget(passthrough);
-    const transport = createDockerTransport(outputTarget);
+    const outputAddress = await listenTestServer(passthrough);
+    const transport = createTestTransport(outputAddress.port);
     await run({
-      component: createClient(Component, transport),
+      component: services.component,
       provider: createClient(Provider, transport),
       observed,
     });
   } finally {
     if (passthrough) await closeComponentServer(passthrough).catch(() => {});
     await closeComponentServer(upstream).catch(() => {});
+    await upstreamFixture.cleanup();
   }
 }
 
@@ -190,13 +216,11 @@ function upstreamServer(
 ) {
   const bindings = resolveBindings(parseDeclaration(`
     component upstream
-    provide cyclo.component.v1.Component
     provide cyclo.provider.v1.Provider
-  `), [Component, Provider]);
+  `), [Provider]);
   return createComponentServer({
     bindings,
     implementations: new Map([
-      [Component.typeName, { health: () => ({ status: HealthStatus.READY }) }],
       [Provider.typeName, {
         listModels(_request, context) {
           observed.headers.push(new Headers(context.requestHeader));
@@ -243,10 +267,15 @@ function withTimeout(promise, timeoutMs = 1_000) {
   ]).finally(() => clearTimeout(timer));
 }
 
-async function listenTarget(server) {
-  const address = await listenComponentServer(server, {
-    host: "127.0.0.1",
-    port: 0,
+async function listenInputFixture(server) {
+  const root = await mkdtemp(join(tmpdir(), "cyclo-dcomp-input-"));
+  const path = join(root, "upstream.sock");
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, resolve);
   });
-  return `dns:///127.0.0.1:${address.port}`;
+  return {
+    target: `unix://${path}`,
+    cleanup: () => rm(root, { recursive: true, force: true }),
+  };
 }

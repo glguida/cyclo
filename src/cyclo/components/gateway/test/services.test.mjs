@@ -12,8 +12,11 @@ import { createProvider, envApiKeyAuth } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { HealthStatus } from "@cyclo/component/contract";
 import { AuthenticationMethod } from "@cyclo/gateway-protocol/contract";
-import { closeComponentServer, listenComponentServer } from "@cyclo/component/server";
-import { createDockerTransport } from "@cyclo/component/transport";
+import { closeComponentServer } from "@cyclo/component/server";
+import {
+  createTestTransport,
+  listenTestServer,
+} from "@cyclo/component/test-support";
 import { Modality, Provider } from "@cyclo/provider/contract";
 import {
   createResourceExhaustedError,
@@ -412,7 +415,7 @@ test("routes only on model and passes the opaque payload to the endpoint", async
 
   try {
     const target = await listenTarget(server);
-    const client = createClient(Provider, createDockerTransport(target));
+    const client = createClient(Provider, createTestTransport(target));
     const payloads = [];
     for await (const response of client.infer(
       { model: model.id, payload: requestPayload },
@@ -513,7 +516,7 @@ test("preserves typed pre-stream exhaustion through audit and ConnectRPC", async
 
   try {
     const target = await listenTarget(server);
-    const client = createClient(Provider, createDockerTransport(target));
+    const client = createClient(Provider, createTestTransport(target));
     await assert.rejects(
       collect(client.infer({ model: model.id, payload: "opaque" })),
       (error) => error instanceof ConnectError
@@ -580,7 +583,7 @@ test("never returns a gateway credential reflected by a native upstream", async 
 
   try {
     const target = await listenTarget(server);
-    const client = createClient(Provider, createDockerTransport(target));
+    const client = createClient(Provider, createTestTransport(target));
     const payloads = [];
     let failure;
     try {
@@ -899,11 +902,11 @@ async function collect(values) {
 }
 
 async function listenTarget(server) {
-  const address = await listenComponentServer(server, {
+  const address = await listenTestServer(server, {
     host: "127.0.0.1",
     port: 0,
   });
-  return `dns:///127.0.0.1:${address.port}`;
+  return address.port;
 }
 
 function deferred() {

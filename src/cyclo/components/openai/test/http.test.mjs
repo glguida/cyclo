@@ -3,6 +3,7 @@ import test from "node:test";
 
 import OpenAI from "openai";
 
+import { HealthStatus } from "@cyclo/component/contract";
 import { createResourceExhaustedError } from "@cyclo/provider/errors";
 import { encodePayload } from "@cyclo/provider/protocol";
 
@@ -187,7 +188,14 @@ test("an HTTP disconnect cancels the active Provider stream", async () => {
 });
 
 async function withServer(options, run) {
-  const server = createOpenAIHTTPServer(options);
+  const server = createOpenAIHTTPServer({
+    component: {
+      health() {
+        return { status: HealthStatus.READY, message: "ready" };
+      },
+    },
+    ...options,
+  });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);

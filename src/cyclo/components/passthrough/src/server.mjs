@@ -1,7 +1,6 @@
 import { readFile } from "node:fs/promises";
 
 import { resolveBindings } from "@cyclo/component/bindings";
-import { Component } from "@cyclo/component/contract";
 import { parseDeclaration } from "@cyclo/component/declaration";
 import { createComponentServer } from "@cyclo/component/server";
 import { Provider } from "@cyclo/provider/contract";
@@ -16,7 +15,7 @@ export async function createPassthroughServer({
   const declaration = parseDeclaration(await readFile(componentConf, "utf8"), {
     source: componentConf instanceof URL ? componentConf.pathname : String(componentConf),
   });
-  const bindings = resolveBindings(declaration, [Component, Provider]);
+  const bindings = resolveBindings(declaration, [Provider]);
   const upstream = bindings.requires.get("upstream");
   if (bindings.requires.size !== 1 || upstream?.typeName !== Provider.typeName) {
     throw new TypeError("passthrough must require exactly one upstream Provider");
@@ -26,7 +25,6 @@ export async function createPassthroughServer({
     bindings,
     shutdownSignal,
     implementations: new Map([
-      [Component.typeName, services?.component],
       [Provider.typeName, services?.provider],
     ]),
   });

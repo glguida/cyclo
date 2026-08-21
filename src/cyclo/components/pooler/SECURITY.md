@@ -14,9 +14,11 @@ remain in the gateway's private store; the pooler sees account-qualified public
 model IDs and the gateway Provider interface. Do not mount gateway state, Cyclo
 state, host credentials, or the Docker socket into its container.
 
-Port 50051 is intended for DComp's private link networks. The Provider protocol
-has no public-network authentication layer, so the port must not be published
-to an untrusted network.
+Private Provider traffic uses DComp-owned Unix sockets. Port 8080 is the
+component-owned health/catalogue REST API and is published only when this is
+the selected outer Provider. That API has no authentication and reveals model
+catalogue metadata, so it must not be published to an untrusted network. The
+private Provider interface is available only through its DComp socket.
 
 Failover is permitted only for valid typed `RESOURCE_EXHAUSTED(retry_at)`
 received before the first streamed response. Malformed, missing, duplicated,

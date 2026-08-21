@@ -6,12 +6,15 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { HealthStatus } from "@cyclo/component/contract";
-import { closeComponentServer, listenComponentServer } from "@cyclo/component/server";
+import {
+  closeHostAPIServer,
+  listenHostAPIServer,
+} from "@cyclo/component/http";
 import { AuthenticationMethod } from "@cyclo/gateway-protocol/contract";
 import { Modality } from "@cyclo/provider/contract";
 import { PI_INFERENCE_FORMAT } from "@cyclo/provider/protocol";
 
-import { createGatewayServer } from "../src/server.mjs";
+import { createGatewayHTTPServer } from "../src/http.mjs";
 
 const execute = promisify(execFile);
 const testDirectory = dirname(fileURLToPath(import.meta.url));
@@ -87,10 +90,10 @@ test("the Python host client consumes the real JavaScript gateway contract", asy
       async *infer() {},
     },
   };
-  const server = await createGatewayServer({ services });
+  const server = createGatewayHTTPServer({ services });
 
   try {
-    const address = await listenComponentServer(server, {
+    const address = await listenHostAPIServer(server, {
       host: "127.0.0.1",
       port: 0,
     });
@@ -106,7 +109,7 @@ test("the Python host client consumes the real JavaScript gateway contract", asy
       },
     );
   } finally {
-    await closeComponentServer(server);
+    await closeHostAPIServer(server);
   }
 
   assert.equal(calls.length, 3);

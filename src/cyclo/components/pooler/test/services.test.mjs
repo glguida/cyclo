@@ -4,20 +4,27 @@ import test from "node:test";
 
 import { createClient, Code, ConnectError } from "@connectrpc/connect";
 import { resolveBindings } from "@cyclo/component/bindings";
-import { Component, HealthStatus } from "@cyclo/component/contract";
+import { HealthStatus } from "@cyclo/component/contract";
 import { parseDeclaration } from "@cyclo/component/declaration";
+import {
+  closeHostAPIServer,
+  listenHostAPIServer,
+} from "@cyclo/component/http";
 import {
   closeComponentServer,
   createComponentServer,
-  listenComponentServer,
 } from "@cyclo/component/server";
-import { createDockerTransport } from "@cyclo/component/transport";
+import {
+  createTestTransport,
+  listenTestServer,
+} from "@cyclo/component/test-support";
 import { Provider } from "@cyclo/provider/contract";
 import {
   createResourceExhaustedError,
   resourceExhaustedRetryAt,
 } from "@cyclo/provider/errors";
 import { PI_INFERENCE_FORMAT } from "@cyclo/provider/protocol";
+import { createProviderHTTPServer } from "@cyclo/provider/http";
 
 import { parseArguments } from "../src/config.mjs";
 import { checkPoolerHealth } from "../src/healthcheck.mjs";
@@ -31,13 +38,13 @@ const EXACT_CONFIG = parseArguments([
 ]);
 const PAYLOAD = " { \"tools\": [{\"schema\": {\"anyOf\": []}}], \"future\": true } ";
 
-test("declares Component and Provider with exactly one upstream Provider", async () => {
+test("declares one Provider output and one upstream Provider", async () => {
   const declaration = parseDeclaration(
     await readFile(new URL("../component.conf", import.meta.url), "utf8"),
   );
   assert.deepEqual(declaration, {
     name: "pooler",
-    provides: [Component.typeName, Provider.typeName],
+    provides: [Provider.typeName],
     requires: [{ name: "upstream", service: Provider.typeName }],
   });
 });
@@ -204,9 +211,9 @@ test("health and RPC failures expose the same catalogue diagnostic once", async 
     + "configured providers: missing, account-one; "
     + "available upstream providers: account-one, account-two, other";
 
-  await withPooler({}, async ({ component, provider, target }) => {
-    assert.deepEqual(await component.health({}), {
-      $typeName: "cyclo.component.v1.HealthResponse",
+  await withPooler({}, async ({ component, provider, healthURL }) => {
+    const signal = new AbortController().signal;
+    assert.deepEqual(await component.health({}, { signal }), {
       status: HealthStatus.NOT_READY,
       message: expected,
     });
@@ -215,10 +222,9 @@ test("health and RPC failures expose the same catalogue diagnostic once", async 
       assert.equal(error.rawMessage, expected);
       return true;
     });
-    await assert.rejects(
-      checkPoolerHealth({ target }),
-      new Error(`pooler is not ready: ${expected}`),
-    );
+    assert.equal(await checkPoolerHealth({ url: healthURL }), false);
+    const health = await (await fetch(healthURL)).json();
+    assert.deepEqual(health, { status: "not_ready", message: expected });
   }, invalidConfig, {
     logError(message) { diagnostics.push(message); },
   });
@@ -229,9 +235,10 @@ test("health and RPC failures expose the same catalogue diagnostic once", async 
 async function withPooler(overrides, run, config = EXACT_CONFIG, serviceOptions = {}) {
   const upstream = upstreamServer(overrides);
   let pooler;
+  let httpServer;
   try {
     const upstreamTarget = await listenTarget(upstream);
-    const upstreamClient = createClient(Provider, createDockerTransport(upstreamTarget));
+    const upstreamClient = createClient(Provider, createTestTransport(upstreamTarget));
     const services = createPoolerServices({
       upstream: {
         client: upstreamClient,
@@ -249,13 +256,22 @@ async function withPooler(overrides, run, config = EXACT_CONFIG, serviceOptions 
     });
     pooler = await createPoolerServer({ services });
     const target = await listenTarget(pooler);
-    const transport = createDockerTransport(target);
+    const transport = createTestTransport(target);
+    httpServer = createProviderHTTPServer({
+      component: services.component,
+      provider: services.provider,
+    });
+    const httpAddress = await listenHostAPIServer(httpServer, {
+      host: "127.0.0.1",
+      port: 0,
+    });
     await run({
-      component: createClient(Component, transport),
+      component: services.component,
       provider: createClient(Provider, transport),
-      target,
+      healthURL: `http://127.0.0.1:${httpAddress.port}/health`,
     });
   } finally {
+    if (httpServer) await closeHostAPIServer(httpServer).catch(() => {});
     if (pooler) await closeComponentServer(pooler).catch(() => {});
     await closeComponentServer(upstream).catch(() => {});
   }
@@ -264,9 +280,8 @@ async function withPooler(overrides, run, config = EXACT_CONFIG, serviceOptions 
 function upstreamServer(overrides = {}) {
   const bindings = resolveBindings(parseDeclaration(`
     component upstream
-    provide cyclo.component.v1.Component
     provide cyclo.provider.v1.Provider
-  `), [Component, Provider]);
+  `), [Provider]);
   const implementation = {
     listModels: () => ({ models: models() }),
     async *infer(request) { yield { payload: request.payload }; },
@@ -275,9 +290,6 @@ function upstreamServer(overrides = {}) {
   return createComponentServer({
     bindings,
     implementations: new Map([
-      [Component.typeName, {
-        health: () => ({ status: HealthStatus.READY, message: "ready" }),
-      }],
       [Provider.typeName, implementation],
     ]),
   });
@@ -315,11 +327,11 @@ function model(id, contextWindowTokens, maxOutputTokens) {
 }
 
 async function listenTarget(server) {
-  const address = await listenComponentServer(server, {
+  const address = await listenTestServer(server, {
     host: "127.0.0.1",
     port: 0,
   });
-  return `dns:///127.0.0.1:${address.port}`;
+  return address.port;
 }
 
 async function collect(stream) {

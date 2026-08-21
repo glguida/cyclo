@@ -9,7 +9,7 @@ OpenAI client ──HTTP──> openai component ──Provider/ConnectRPC──
 
 It is deliberately not part of `team/pi`. The team adapter translates in the
 other direction inside a Pi process; this package has its own process,
-declaration, image, health service, lifecycle, and tests.
+declaration, image, HTTP health route, lifecycle, and tests.
 
 The HTTP listener implements the stateless Responses subset:
 
@@ -29,20 +29,18 @@ tools, remote/file image fetching, structured output, and parameters that
 cannot be represented faithfully by the Pi ABI are rejected rather than
 silently changed. HTTP authorization headers never enter the Provider payload.
 
-The component listens on two ports:
+The component listens on port 8080 for both `GET /health` and its OpenAI HTTP
+API, configurable with `CYCLO_OPENAI_HOST` and `CYCLO_OPENAI_PORT`. Health is
+not bearer-protected so the OCI probe can call it.
 
-- `50051`: `cyclo.component.v1.Component` health service.
-- `8080`: OpenAI HTTP API, configurable with `CYCLO_OPENAI_HOST` and
-  `CYCLO_OPENAI_PORT`.
-
-It reads its required Provider target from `DCOMP_LINK_PROVIDER`, for example
-`dns:///gateway:50051`. Set `CYCLO_OPENAI_API_KEY` to require the same bearer
+It connects its private Provider input through the DComp 0.2 SDK using
+`DCOMP_IN_PROVIDER`. Set `CYCLO_OPENAI_API_KEY` to require the same bearer
 token from HTTP clients. Without it, authentication is intentionally disabled;
 the listener should then remain on a private component network or be published
 only to loopback.
 
 ```sh
-DCOMP_LINK_PROVIDER=dns:///gateway:50051 \
+DCOMP_IN_PROVIDER=unix:///run/dcomp/in/provider \
   CYCLO_OPENAI_API_KEY=local-secret \
   node src/main.mjs
 ```

@@ -6,8 +6,14 @@ import { fileURLToPath } from "node:url";
 import { Code, ConnectError } from "@connectrpc/connect";
 import {
   closeComponentServer,
-  listenComponentServer,
+  serveComponentOutput,
 } from "@cyclo/component/server";
+import {
+  closeHostAPIServer,
+  listenHostAPIServer,
+  serverFailure,
+} from "@cyclo/component/http";
+import { createProviderHTTPServer } from "@cyclo/provider/http";
 
 import { createPassthroughServices } from "./services.mjs";
 import { createPassthroughServer } from "./server.mjs";
@@ -17,8 +23,10 @@ export async function runPassthrough({
   env = process.env,
   signalSource = process,
   createUpstream = createUpstreamBinding,
-  listenOptions,
+  apiListenOptions,
   onListening,
+  createHTTPServer = createProviderHTTPServer,
+  serveOutput = serveComponentOutput,
 } = {}) {
   const shutdown = new AbortController();
   let notifySignal;
@@ -35,6 +43,8 @@ export async function runPassthrough({
   signalSource.once("SIGINT", onSignal);
 
   let server;
+  let httpServer;
+  let outputLoop;
   try {
     const upstream = await createUpstream({ env });
     if (shutdown.signal.aborted) return;
@@ -43,16 +53,40 @@ export async function runPassthrough({
       services,
       shutdownSignal: shutdown.signal,
     });
-    const address = await listenComponentServer(server, listenOptions);
+    httpServer = createHTTPServer({
+      component: services.component,
+      provider: services.provider,
+      shutdownSignal: shutdown.signal,
+    });
+    const componentFailure = serverFailure(server);
+    const httpFailure = serverFailure(httpServer);
+    outputLoop = serveOutput(server, "provider", {
+      signal: shutdown.signal,
+      env,
+    });
+    const outputFailure = unexpectedOutputStop(outputLoop, shutdown.signal);
+    for (const failure of [componentFailure, httpFailure, outputFailure]) {
+      void failure.catch(() => {});
+    }
+    const address = await listenHostAPIServer(httpServer, apiListenOptions);
     onListening?.(address);
-    await Promise.race([signaled, serverFailure(server)]);
+    await Promise.race([
+      signaled,
+      outputFailure,
+      componentFailure,
+      httpFailure,
+    ]);
   } finally {
     signalSource.removeListener("SIGTERM", onSignal);
     signalSource.removeListener("SIGINT", onSignal);
     if (!shutdown.signal.aborted) {
       shutdown.abort(new ConnectError("passthrough stopped", Code.Unavailable));
     }
-    if (server) await closeComponentServer(server);
+    await Promise.all([
+      server ? closeComponentServer(server) : Promise.resolve(),
+      httpServer ? closeHostAPIServer(httpServer) : Promise.resolve(),
+      outputLoop ? outputLoop.catch(() => {}) : Promise.resolve(),
+    ]);
   }
 }
 
@@ -63,8 +97,9 @@ export async function main(argv = process.argv.slice(2)) {
   await runPassthrough();
 }
 
-function serverFailure(server) {
-  return new Promise((_, reject) => server.once("error", reject));
+async function unexpectedOutputStop(outputLoop, signal) {
+  await outputLoop;
+  if (!signal.aborted) throw new Error("passthrough Provider output stopped");
 }
 
 function isMain() {

@@ -1,4 +1,7 @@
 **
+!vendor/
+!vendor/dcomp-component/
+!vendor/dcomp-component/**
 !protocol/component/package.json
 !protocol/component/package-lock.json
 !protocol/component/src/**

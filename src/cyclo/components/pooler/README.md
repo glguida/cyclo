@@ -6,8 +6,10 @@ member only when the selected member reports the Provider protocol's typed,
 pre-stream `RESOURCE_EXHAUSTED(retry_at)` error.
 
 The pooler is an intermediate Provider component. It requires one Provider
-input named `upstream`, provides Component health and Provider RPC services,
-and holds no credentials.
+input named `upstream`, provides one Provider output, and holds no credentials.
+Its private Provider input/output use DComp 0.2 Unix
+sockets. Its independent port-8080 host API exposes only `GET /health` and
+`GET /v1/models` so it can be the outer Provider.
 
 ## `host.conf`
 
@@ -73,7 +75,7 @@ From the parent components directory:
 docker build -t cyclo-pooler:dev -f pooler/Dockerfile .
 ```
 
-The image runs as UID/GID 1000 and exposes only its DComp-managed component
-port. Its OCI healthcheck reports catalogue validation failures without leaking
+The image runs as UID/GID 1000 and exposes only its component-owned REST API
+port; private Provider traffic has no TCP listener. Its OCI healthcheck reports catalogue validation failures without leaking
 credentials, because the component never receives provider credentials. See
 [SECURITY.md](SECURITY.md) for the complete trust boundary.

@@ -3,8 +3,9 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import test from "node:test";
 
-import { Code, ConnectError } from "@connectrpc/connect";
+import { Code, ConnectError, createClient } from "@connectrpc/connect";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
+import { createTestTransport } from "@cyclo/component/test-support";
 import { Modality, Provider, ResourceExhaustionSchema } from "@cyclo/provider/contract";
 import { createResourceExhaustedError } from "@cyclo/provider/errors";
 import { PI_INFERENCE_FORMAT } from "@cyclo/provider/protocol";
@@ -31,6 +32,14 @@ test("pins the Pi package to the inference format advertised on the wire", async
   );
 });
 
+test("constructs the Provider client from the DComp 0.2 input environment", () => {
+  const client = providerClient("provider", {
+    DCOMP_IN_PROVIDER: "unix:///run/dcomp/in/provider",
+  });
+  assert.equal(typeof client.listModels, "function");
+  assert.throws(() => providerClient("provider", {}), /DCOMP_IN_PROVIDER/u);
+});
+
 test("uses the shared Pi route-ID semantics", () => {
   for (const fixture of MODEL_ID_CASES) {
     const id = fixture.prefix + fixture.unit.repeat(fixture.repeat) + fixture.suffix;
@@ -46,11 +55,11 @@ test("uses the shared Pi route-ID semantics", () => {
 });
 
 test("sends one opaque Pi call frame and returns native Pi events unchanged", async () => {
-  await withProvider(async ({ target, state }) => {
+  await withProvider(async ({ client, state }) => {
     const registrations = new Map();
     assert.equal(await registerCycloProviders({
       registerProvider(name, configuration) { registrations.set(name, configuration); },
-    }, { target }), 2);
+    }, { client }), 2);
 
     const registration = registrations.get("work");
     const selected = selectedModel(registration, "model-a");
@@ -224,7 +233,7 @@ test("waits and replays after gateway 429 exhaustion crosses real ConnectRPC", a
     const port = await listen(server);
     const events = [];
     for await (const event of streamProvider(
-      providerClient(`dns:///127.0.0.1:${port}`),
+      createClient(Provider, createTestTransport(port)),
       model.id,
       selected,
       { messages: [{ role: "user", content: "retry through gateway", timestamp: 0 }] },
@@ -252,8 +261,8 @@ test("waits and replays after gateway 429 exhaustion crosses real ConnectRPC", a
 });
 
 test("propagates cancellation through ConnectRPC", async () => {
-  await withProvider(async ({ target, state }) => {
-    const registration = await oneRegistration(target);
+  await withProvider(async ({ client, state }) => {
+    const registration = await oneRegistration(client);
     const controller = new AbortController();
     const iterator = registration.streamSimple(
       selectedModel(registration, "model-a"),
@@ -271,8 +280,8 @@ test("propagates cancellation through ConnectRPC", async () => {
 });
 
 test("turns transport and JSON failures into Pi error terminals", async () => {
-  await withProvider(async ({ target }) => {
-    const registration = await oneRegistration(target);
+  await withProvider(async ({ client }) => {
+    const registration = await oneRegistration(client);
     const events = [];
     for await (const event of registration.streamSimple(
       selectedModel(registration, "model-a"),
@@ -488,7 +497,10 @@ async function withProvider(run) {
   }));
   try {
     const port = await listen(server);
-    await run({ target: `dns:///127.0.0.1:${port}`, state });
+    await run({
+      client: createClient(Provider, createTestTransport(port)),
+      state,
+    });
   } finally {
     await close(server);
   }
@@ -618,11 +630,11 @@ function nativeGatewayRoute(publicModel, streamer) {
   };
 }
 
-async function oneRegistration(target) {
+async function oneRegistration(client) {
   const registrations = new Map();
   await registerCycloProviders({
     registerProvider(name, configuration) { registrations.set(name, configuration); },
-  }, { target });
+  }, { client });
   return registrations.get("work");
 }
 

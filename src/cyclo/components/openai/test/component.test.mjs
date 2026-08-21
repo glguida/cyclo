@@ -1,18 +1,16 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
-import { createClient } from "@connectrpc/connect";
 import { resolveBindings } from "@cyclo/component/bindings";
-import { Component, HealthStatus } from "@cyclo/component/contract";
 import { parseDeclaration } from "@cyclo/component/declaration";
 import {
   closeComponentServer,
   createComponentServer,
-  listenComponentServer,
 } from "@cyclo/component/server";
-import { createDockerTransport } from "@cyclo/component/transport";
 import { Provider } from "@cyclo/provider/contract";
 import { encodePayload } from "@cyclo/provider/protocol";
 import OpenAI from "openai";
@@ -26,37 +24,33 @@ test("is declared as an independent terminal component with one Provider input",
   const declaration = parseDeclaration(await readFile(declarationUrl, "utf8"));
   assert.deepEqual(declaration, {
     name: "openai",
-    provides: [Component.typeName],
+    provides: [],
     requires: [{ name: "provider", service: Provider.typeName }],
   });
 });
 
-test("runs its own health and OpenAI listeners over a real Provider link", async () => {
+test("runs its own health and OpenAI routes over a real Provider link", async () => {
   const observed = { headers: [], requests: [], failList: false };
   const upstream = providerServer(observed);
   const signalSource = new EventEmitter();
   const listening = deferred();
-  const upstreamTarget = await listenTarget(upstream);
+  const upstreamFixture = await listenInputFixture(upstream);
   const running = runOpenAI({
     env: {
-      DCOMP_LINK_PROVIDER: upstreamTarget,
+      DCOMP_IN_PROVIDER: upstreamFixture.target,
       CYCLO_OPENAI_API_KEY: "edge-secret",
     },
     signalSource,
-    componentListenOptions: { host: "127.0.0.1", port: 0 },
     httpListenOptions: { host: "127.0.0.1", port: 0 },
     onListening: listening.resolve,
   });
 
   try {
     const addresses = await withTimeout(listening.promise);
-    const componentTarget = `dns:///127.0.0.1:${addresses.component.port}`;
-    const component = createClient(Component, createDockerTransport(componentTarget));
-    assert.deepEqual(await component.health({}), {
-      $typeName: "cyclo.component.v1.HealthResponse",
-      status: HealthStatus.READY,
-      message: "ready",
-    });
+    const healthURL = `http://127.0.0.1:${addresses.openai.port}/health`;
+    const health = await fetch(healthURL);
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { status: "ready", message: "ready" });
 
     const openai = new OpenAI({
       apiKey: "edge-secret",
@@ -74,7 +68,7 @@ test("runs its own health and OpenAI listeners over a real Provider link", async
     assert.equal(observed.headers.at(-1).get("authorization"), null);
 
     observed.failList = true;
-    assert.equal((await component.health({})).status, HealthStatus.NOT_READY);
+    assert.equal((await fetch(healthURL)).status, 503);
 
     signalSource.emit("SIGTERM");
     await withTimeout(running);
@@ -83,18 +77,18 @@ test("runs its own health and OpenAI listeners over a real Provider link", async
     signalSource.emit("SIGTERM");
     await running.catch(() => {});
     await closeComponentServer(upstream).catch(() => {});
+    await upstreamFixture.cleanup();
   }
 });
 
 test("requires its Provider link and accepts no command arguments", async () => {
   await assert.rejects(
     runOpenAI({ env: {}, signalSource: new EventEmitter() }),
-    /DCOMP_LINK_PROVIDER is required/u,
+    /DCOMP_IN_PROVIDER is empty/u,
   );
   await assert.rejects(
     runOpenAI({
       env: {
-        DCOMP_LINK_PROVIDER: "dns:///provider:50051",
         CYCLO_OPENAI_API_KEY: "",
       },
       signalSource: new EventEmitter(),
@@ -103,7 +97,6 @@ test("requires its Provider link and accepts no command arguments", async () => 
         callOptions() { return {}; },
       }),
       createServices: () => ({ component: {} }),
-      createComponentServer: async () => ({ close() {} }),
     }),
     /CYCLO_OPENAI_API_KEY must be a non-empty string/u,
   );
@@ -113,15 +106,11 @@ test("requires its Provider link and accepts no command arguments", async () => 
 function providerServer(observed) {
   const bindings = resolveBindings(parseDeclaration(`
     component fixture
-    provide cyclo.component.v1.Component
     provide cyclo.provider.v1.Provider
-  `), [Component, Provider]);
+  `), [Provider]);
   return createComponentServer({
     bindings,
     implementations: new Map([
-      [Component.typeName, {
-        health() { return { status: HealthStatus.READY, message: "ready" }; },
-      }],
       [Provider.typeName, {
         listModels(_request, context) {
           observed.headers.push(new Headers(context.requestHeader));
@@ -139,12 +128,17 @@ function providerServer(observed) {
   });
 }
 
-async function listenTarget(server) {
-  const address = await listenComponentServer(server, {
-    host: "127.0.0.1",
-    port: 0,
+async function listenInputFixture(server) {
+  const root = await mkdtemp(join(tmpdir(), "cyclo-dcomp-input-"));
+  const path = join(root, "provider.sock");
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, resolve);
   });
-  return `dns:///127.0.0.1:${address.port}`;
+  return {
+    target: `unix://${path}`,
+    cleanup: () => rm(root, { recursive: true, force: true }),
+  };
 }
 
 function withTimeout(promise, timeoutMs = 2_000) {

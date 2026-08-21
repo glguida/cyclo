@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 
 import { Code, ConnectError } from "@connectrpc/connect";
+import { HealthStatus } from "@cyclo/component/contract";
 import { resourceExhaustedRetryAt } from "@cyclo/provider/errors";
 
 import {
@@ -19,6 +20,7 @@ const DEFAULT_CATALOGUE_TIMEOUT_MS = 10_000;
 
 export function createOpenAIHTTPServer({
   client,
+  component,
   apiKey,
   shutdownSignal,
   maxRequestBytes = MAX_OPENAI_REQUEST_BYTES,
@@ -29,6 +31,9 @@ export function createOpenAIHTTPServer({
 } = {}) {
   if (!client || typeof client.listModels !== "function" || typeof client.infer !== "function") {
     throw new TypeError("a Cyclo Provider client is required");
+  }
+  if (!component || typeof component.health !== "function") {
+    throw new TypeError("a component health implementation is required");
   }
   if (apiKey !== undefined && (typeof apiKey !== "string" || !apiKey)) {
     throw new TypeError("apiKey must be a non-empty string");
@@ -43,6 +48,7 @@ export function createOpenAIHTTPServer({
   const server = createServer((request, response) => {
     void serve(request, response, {
       client,
+      component,
       apiKey,
       shutdownSignal,
       maxRequestBytes,
@@ -59,15 +65,29 @@ export function createOpenAIHTTPServer({
     });
   });
 
-  if (shutdownSignal) {
-    if (shutdownSignal.aborted) server.close();
-    else shutdownSignal.addEventListener("abort", () => server.close(), { once: true });
-  }
   return server;
 }
 
 async function serve(request, response, options) {
   applyCommonHeaders(response);
+  const url = requestURL(request);
+  if (url.pathname === "/health") {
+    if (request.method !== "GET") {
+      response.setHeader("allow", "GET");
+      throw new OpenAIRequestError("Method not allowed", {
+        status: 405,
+        code: "method_not_allowed",
+      });
+    }
+    const signal = requestSignal(request, response, options.shutdownSignal);
+    const health = await options.component.health({}, { signal });
+    const ready = health?.status === HealthStatus.READY;
+    sendJSON(response, ready ? 200 : 503, {
+      status: ready ? "ready" : "not_ready",
+      message: safeMessage(health?.message),
+    });
+    return;
+  }
   if (!authorized(request, options.apiKey)) {
     response.setHeader("www-authenticate", 'Bearer realm="cyclo-openai"');
     throw new OpenAIRequestError("Incorrect API key provided", {
@@ -77,7 +97,6 @@ async function serve(request, response, options) {
     });
   }
 
-  const url = requestURL(request);
   if (request.method === "GET" && url.pathname === "/v1/models") {
     const signal = requestSignal(request, response, options.shutdownSignal);
     const result = await listOpenAIModels(options.client, {
@@ -441,4 +460,14 @@ function safePath(value) {
     .replace(/\s+/gu, " ")
     .trim()
     .slice(0, 256) || "/";
+}
+
+function safeMessage(value) {
+  return typeof value === "string"
+    ? value
+      .replace(/[\u0000-\u001f\u007f]/gu, " ")
+      .replace(/\s+/gu, " ")
+      .trim()
+      .slice(0, 512)
+    : "";
 }
