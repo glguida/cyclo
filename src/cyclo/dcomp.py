@@ -65,7 +65,7 @@ class DCompNetworkStatus:
 @dataclass(frozen=True)
 class DCompProxyStatus:
     instance_id: str = ""
-    digest: str = ""
+    digest: str | None = None
     pid: int = 0
     ready: bool = False
     inputs: int = 0
@@ -539,6 +539,16 @@ def _string(value: Mapping[str, object], key: str, source: str) -> str:
     return result
 
 
+def _optional_string(
+    value: Mapping[str, object],
+    key: str,
+    source: str,
+) -> str | None:
+    if key not in value:
+        return None
+    return _string(value, key, source)
+
+
 def _integer(value: Mapping[str, object], key: str, source: str) -> int:
     result = value.get(key)
     if type(result) is not int:
@@ -641,7 +651,7 @@ def _proxy_from_object(value: object) -> DCompProxyStatus:
     payload = _nested_object(value, source)
     return DCompProxyStatus(
         instance_id=_string(payload, "instance_id", source),
-        digest=_string(payload, "digest", source),
+        digest=_optional_string(payload, "digest", source),
         pid=_nonnegative_integer(payload, "pid", source),
         ready=_boolean(payload, "ready", source),
         inputs=_nonnegative_integer(payload, "inputs", source),

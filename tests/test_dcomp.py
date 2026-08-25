@@ -390,6 +390,72 @@ def test_parses_typed_machine_status_and_accepts_degraded_exit_one(
     ]
 
 
+def test_status_accepts_omitted_unconverged_proxy_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_discovery(monkeypatch)
+    payload = {
+        "api_version": DCOMP_API_VERSION,
+        "name": "cyclo-test",
+        "desired": False,
+        "operational": False,
+        "digest": "",
+        "operation": "",
+        "phase": "",
+        "proxy": {
+            "instance_id": "",
+            "pid": 0,
+            "ready": False,
+            "inputs": 0,
+            "outputs": 0,
+            "active_connections": 0,
+            "problem": "",
+        },
+        "networks": [],
+        "components": [],
+    }
+    replies = iter(
+        (
+            subprocess.CompletedProcess([], 0, VERSION, ""),
+            subprocess.CompletedProcess([], 1, json.dumps(payload), ""),
+        )
+    )
+    monkeypatch.setattr(subprocess, "run", lambda *_args, **_options: next(replies))
+    client = DCompClient(
+        StateStore(tmp_path / "state"),
+        environment={"PATH": "/bin"},
+    )
+
+    status = client.status("cyclo-test")
+
+    assert status.proxy.digest is None
+
+
+def test_status_rejects_nonstring_present_proxy_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_discovery(monkeypatch)
+    payload = json.loads(status_json())
+    payload["proxy"]["digest"] = None
+    replies = iter((VERSION, json.dumps(payload)))
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda command, **_options: subprocess.CompletedProcess(
+            command, 0, next(replies), ""
+        ),
+    )
+    client = DCompClient(
+        StateStore(tmp_path / "state"),
+        environment={"PATH": "/bin"},
+    )
+
+    with pytest.raises(CycloError, match="proxy response: digest must be a string"):
+        client.status("cyclo-test")
+
+
 def test_resolves_verified_volume_through_machine_api(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

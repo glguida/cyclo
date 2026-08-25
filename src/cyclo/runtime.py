@@ -359,7 +359,6 @@ class CycloRuntime:
             or observed.retiring_components
             or observed.retiring_networks
             or observed.proxy.instance_id
-            or observed.proxy.digest
             or observed.proxy.pid
             or observed.proxy.ready
             or observed.proxy.inputs
